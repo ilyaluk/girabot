@@ -1,19 +1,19 @@
 package main
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
+	"crypto/ed25519"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	tele "gopkg.in/telebot.v3"
@@ -143,57 +143,58 @@ func (s *server) handleWebSelectStation(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusOK)
 }
 
-var (
-	hmacKey     []byte
-	hmacKeyOnce sync.Once
-)
+// telegramPublicKey is the key Telegram signs Mini App data with in its
+// production environment.
+var telegramPublicKey = mustDecodeHex("e7bf03a2fa4602af4580703d88dda5bb59f32ed8b02a56c187fe7d34caed242d")
+
+func mustDecodeHex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
 func (s *server) validateTgUserId(r *http.Request) (int64, error) {
-	// https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
-	hmacKeyOnce.Do(func() {
-		h := hmac.New(sha256.New, []byte("WebAppData"))
-		h.Write([]byte(s.bot.Token))
-		hmacKey = h.Sum(nil)
-	})
+	return validateInitData(r.URL.Query(), s.bot.Me.ID, telegramPublicKey, time.Now())
+}
 
-	q := r.URL.Query()
-
-	gotHashHex := q.Get("hash")
-	gotHash, err := hex.DecodeString(gotHashHex)
+// validateInitData checks that Telegram signed the Mini App data for this bot,
+// and returns the ID of the user it was issued to. Unlike the hash, the
+// signature can be checked without the bot token.
+// https://core.telegram.org/bots/webapps#validating-data-for-third-party-use
+func validateInitData(q url.Values, botID int64, key ed25519.PublicKey, now time.Time) (int64, error) {
+	signature, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(q.Get("signature"), "="))
 	if err != nil {
-		return 0, fmt.Errorf("bad hash format")
+		return 0, fmt.Errorf("bad signature format")
 	}
-	q.Del("hash")
 
-	// Data-check-string is a chain of all received fields, sorted alphabetically,
-	// in the format key=<value> with a line feed character ('\n', 0x0A) used as separator
+	// Data-check-string is "<bot_id>:WebAppData" followed by all received fields
+	// except hash and signature, sorted alphabetically, in the format key=<value>.
+	// A line feed character ('\n', 0x0A) is used as separator.
 	keys := make([]string, 0, len(q))
 	for k := range q {
-		keys = append(keys, k)
+		if k != "hash" && k != "signature" {
+			keys = append(keys, k)
+		}
 	}
 	sort.Strings(keys)
 
-	var dataCheckParts []string
+	dataCheckParts := []string{fmt.Sprintf("%d:WebAppData", botID)}
 	for _, k := range keys {
 		dataCheckParts = append(dataCheckParts, fmt.Sprintf("%s=%s", k, q.Get(k)))
 	}
 
-	dataCheckString := strings.Join(dataCheckParts, "\n")
-	h := hmac.New(sha256.New, hmacKey)
-	h.Write([]byte(dataCheckString))
-	expectedHash := h.Sum(nil)
-
-	if !hmac.Equal(expectedHash, gotHash) {
-		return 0, fmt.Errorf("bad hash")
+	if !ed25519.Verify(key, []byte(strings.Join(dataCheckParts, "\n")), signature) {
+		return 0, fmt.Errorf("bad signature")
 	}
 
-	authDateStr := q.Get("auth_date")
-	authDate, err := strconv.ParseInt(authDateStr, 10, 64)
+	authDate, err := strconv.ParseInt(q.Get("auth_date"), 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("bad auth_date")
 	}
 
-	delta := time.Now().Sub(time.Unix(authDate, 0))
+	delta := now.Sub(time.Unix(authDate, 0))
 	if math.Abs(delta.Minutes()) > 10 {
 		return 0, fmt.Errorf("bad auth_date")
 	}

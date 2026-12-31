@@ -22,6 +22,10 @@ In current setup bot is expected to be run behind a reverse proxy, which is resp
 
 Set -domain and -url-prefix accordingly, and confugure your reverse proxy to forward requests to the bot port.
 
+The bot can also run without knowing its token, behind a proxy that adds it. Point -telegram-api-url to the proxy,
+which should accept Bot API methods as `<url>/<method>`, and set -bot-username. The bot checks the username on start and
+exits before touching the database or the webhook if it is running as some other bot.
+
 ## Gira API details
 
 Gira moved to the VAIMOO platform in 2026. The bot now talks to three services:

@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	tele "gopkg.in/telebot.v3"
@@ -124,6 +125,11 @@ var (
 	urlPrefix  = flag.String("url-prefix", "/girabot_prod", "url prefix for webapp")
 	listenPort = flag.String("port", "8001", "port to listen on")
 	debugPort  = flag.String("debug-port", "9090", "debug port to listen on (metrics/pprof)")
+
+	telegramAPIURL = flag.String("telegram-api-url", "",
+		"base URL of a proxy that adds the bot token itself; methods are called as <url>/<method> and TOKEN is not used")
+	botUsername = flag.String("bot-username", "",
+		"username the bot must have, the program exits if it differs (required with -telegram-api-url)")
 )
 
 func main() {
@@ -134,6 +140,31 @@ func main() {
 		sessionSources:     map[int64]*sessionSource{},
 		activeTripsCancels: map[int64]context.CancelFunc{},
 	}
+
+	webhook := &tele.Webhook{
+		SecretToken: getRandomString(32),
+		Endpoint: &tele.WebhookEndpoint{
+			PublicURL: fmt.Sprintf("https://%s%s/webhook", *domain, *urlPrefix),
+		},
+	}
+
+	// Connect to Telegram first: running as the wrong bot must not touch the
+	// database or the webhook.
+	settings, err := telegramSettings(*telegramAPIURL, os.Getenv("TOKEN"), *botUsername)
+	if err != nil {
+		log.Fatal(err)
+	}
+	settings.Poller = stoppablePoller{webhook}
+	settings.OnError = s.onError
+
+	b, err := tele.NewBot(settings)
+	if err != nil {
+		log.Fatal(redactToken(err.Error(), settings.Token))
+	}
+	if err := checkBotUsername(b.Me, *botUsername); err != nil {
+		log.Fatal(err)
+	}
+	s.bot = b
 
 	// open DB
 	db, err := gorm.Open(sqlite.Open(*dbPath), &gorm.Config{})
@@ -153,13 +184,6 @@ func main() {
 	}
 
 	s.db = db
-
-	webhook := &tele.Webhook{
-		SecretToken: getRandomString(32),
-		Endpoint: &tele.WebhookEndpoint{
-			PublicURL: fmt.Sprintf("https://%s%s/webhook", *domain, *urlPrefix),
-		},
-	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/webhook", webhook)
@@ -184,27 +208,8 @@ func main() {
 		}
 	}()
 
-	tgHTTPC := &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConnsPerHost: 100,
-		},
-	}
-
-	// create bot
-	b, err := tele.NewBot(tele.Settings{
-		Token:   os.Getenv("TOKEN"),
-		Poller:  webhook,
-		OnError: s.onError,
-		Client:  tgHTTPC,
-	})
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	s.bot = b
-
 	done := make(chan os.Signal, 1)
-	signal.Notify(done, os.Interrupt)
+	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
 
 	go func() {
 		<-done
@@ -369,7 +374,7 @@ func (s *server) onError(err error, c tele.Context) {
 			return
 
 		case strings.Contains(err.Error(), "read: connection reset by peer") &&
-			strings.Contains(err.Error(), "https://api.telegram.org/"):
+			strings.Contains(err.Error(), s.bot.URL+"/"):
 
 			log.Println("bot: ignoring connection reset error")
 			if _, err := s.bot.Send(tele.ChatID(*adminID), "connreset: "+err.Error(), tele.ModeMarkdown); err != nil {
@@ -490,7 +495,7 @@ func (s *server) onError(err error, c tele.Context) {
 			err,
 		)
 		// sometimes error message contains token, redact it
-		msg = strings.ReplaceAll(msg, s.bot.Token, "<token>")
+		msg = redactToken(msg, s.bot.Token)
 		if err := c.Send(msg); err != nil {
 			log.Println("bot: error sending recovered error to user:", err)
 		}
@@ -541,7 +546,7 @@ func getAction(c tele.Context, u User) string {
 // would otherwise have to log in again.
 func (s *server) refreshTokensWatcher() {
 	done := make(chan os.Signal, 1)
-	signal.Notify(done, os.Interrupt)
+	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
 
 	for {
 		select {
