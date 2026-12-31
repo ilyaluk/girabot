@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	tele "gopkg.in/telebot.v3"
 )
@@ -93,5 +94,47 @@ func TestRedactToken(t *testing.T) {
 	}
 	if got := redactToken("some error", ""); got != "some error" {
 		t.Errorf("an empty token garbled the message: %q", got)
+	}
+}
+
+func TestWebhookStop(t *testing.T) {
+	for name, response := range map[string]string{
+		"webhook set":    `{"ok":true,"result":true}`,
+		"webhook failed": `{"ok":false,"error_code":400,"description":"Bad Request: bad webhook"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			called := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, response)
+				called <- struct{}{}
+			}))
+			defer srv.Close()
+
+			b, err := tele.NewBot(tele.Settings{
+				URL:     srv.URL,
+				Offline: true,
+				OnError: func(error, tele.Context) {},
+				Poller: stoppablePoller{&tele.Webhook{
+					Endpoint: &tele.WebhookEndpoint{PublicURL: "https://bot.example/webhook"},
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			stopped := make(chan struct{})
+			go func() {
+				b.Start()
+				close(stopped)
+			}()
+			<-called
+			b.Stop()
+
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the bot did not stop")
+			}
+		})
 	}
 }

@@ -154,7 +154,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	settings.Poller = webhook
+	settings.Poller = stoppablePoller{webhook}
 	settings.OnError = s.onError
 
 	b, err := tele.NewBot(settings)

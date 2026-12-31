@@ -92,3 +92,16 @@ func redactToken(msg, token string) string {
 	}
 	return strings.ReplaceAll(msg, token, "<token>")
 }
+
+// stoppablePoller works around telebot's webhook closing the stop channel that
+// Bot.Start closes as well, which panics on every shutdown.
+type stoppablePoller struct {
+	tele.Poller
+}
+
+func (p stoppablePoller) Poll(b *tele.Bot, dest chan tele.Update, stop chan struct{}) {
+	// The webhook gets a channel of its own to close. It is never told to stop:
+	// without a listener it has nothing to clean up, and the process is exiting.
+	go p.Poller.Poll(b, dest, make(chan struct{}))
+	<-stop
+}
