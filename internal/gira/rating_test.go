@@ -1,0 +1,146 @@
+package gira
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ilyaluk/girabot/internal/vaimoo"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type staticSession struct{}
+
+func (staticSession) Session(bool) (*vaimoo.Session, error) {
+	return &vaimoo.Session{AccessToken: "token", UserID: 1}, nil
+}
+
+func testClient(handle func(r *http.Request) (int, string)) *Client {
+	return New(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		status, body := handle(r)
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})}, staticSession{})
+}
+
+func TestRateTripPayload(t *testing.T) {
+	var got map[string]any
+	c := testClient(func(r *http.Request) (int, string) {
+		if r.URL.Path != "/user-feedback" {
+			t.Errorf("unexpected request to %s", r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		return 200, `{}`
+	})
+
+	err := c.RateTrip(context.Background(), "123", "E0980", TripRating{Rating: 2, Reasons: []string{"saddle", "brakes"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["geoFenceId"] != 1084.0 || got["tripId"] != 123.0 || got["vehicleVisualId"] != "E0980" {
+		t.Errorf("payload = %v", got)
+	}
+	if want := []any{"Braking issue", "Saddle issue", ""}; !reflect.DeepEqual(got["comment"], want) {
+		t.Errorf("comment = %q, want %q", got["comment"], want)
+	}
+}
+
+func TestFeedbackComment(t *testing.T) {
+	tests := []struct {
+		name   string
+		rating TripRating
+		want   []string
+	}{
+		{"bare", TripRating{Rating: 5}, []string{""}},
+		{"comment only", TripRating{Rating: 5, Comment: " nice "}, []string{"", "nice"}},
+		{"reason and comment", TripRating{Rating: 1, Reasons: []string{"dirty"}, Comment: "mud"}, []string{"Dirty vehicle", "mud"}},
+		{"reasons dropped from a good rating", TripRating{Rating: 4, Reasons: []string{"dirty"}}, []string{""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.rating.feedbackComment(); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestToggleReason(t *testing.T) {
+	var r TripRating
+	r.ToggleReason("gears")
+	r.ToggleReason("brakes")
+	r.ToggleReason("nonsense")
+	r.ToggleReason("gears")
+	if want := []string{"brakes"}; !reflect.DeepEqual(r.Reasons, want) {
+		t.Errorf("Reasons = %q, want %q", r.Reasons, want)
+	}
+}
+
+func TestFinishedTripWaitsForRecord(t *testing.T) {
+	old := finishedTripDelays
+	finishedTripDelays = []time.Duration{0, 0, 0}
+	defer func() { finishedTripDelays = old }()
+
+	const filed = `{"tripId":123,"startDate":"2026-12-31T12:00:00","endDate":"2026-12-31T12:10:00","coveredDistanceInMeters":2990,"tripCost":1.5}`
+	tests := []struct {
+		name         string
+		answers      []string // the last one repeats; empty means not found
+		wantRequests int
+		wantDistance float64
+	}{
+		{"already filed", []string{filed}, 1, 2990},
+		{"filed later", []string{"", `{"tripId":123}`, filed}, 3, 2990},
+		{"never filed", []string{""}, 4, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := 0
+			c := testClient(func(r *http.Request) (int, string) {
+				if r.URL.Path != "/trip/trip-details/123" {
+					t.Errorf("unexpected request to %s", r.URL.Path)
+				}
+				body := tt.answers[min(n, len(tt.answers)-1)]
+				n++
+				if body == "" {
+					return 404, `{}`
+				}
+				return 200, body
+			})
+			got := c.finishedTrip(context.Background(), "123", "E1", time.Now())
+			if n != tt.wantRequests || got.Distance != tt.wantDistance {
+				t.Errorf("requests = %d, distance = %v", n, got.Distance)
+			}
+			if !got.Finished || got.Code != "123" || got.Bike != "E1" || got.EndDate.IsZero() {
+				t.Errorf("incomplete update: %+v", got)
+			}
+		})
+	}
+}
+
+func TestBikeAvailable(t *testing.T) {
+	dock, noDock := "01", ""
+	bike := innerBike{CommunicationId: "132E07360C", IsAvaliable: true}
+	for _, tt := range []struct {
+		dock *string
+		want bool
+	}{{&dock, true}, {&noDock, false}, {nil, false}} {
+		bike.DockingPointVisualId = tt.dock
+		if got := bike.available(); got != tt.want {
+			t.Errorf("available() = %v, want %v", got, tt.want)
+		}
+	}
+}

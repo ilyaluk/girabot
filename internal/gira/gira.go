@@ -47,6 +47,8 @@ var (
 	ErrHasNoActiveSubscriptions = errors.New("gira: has no active subscriptions")
 	ErrBikeAlreadyInTrip        = errors.New("gira: bike already in trip")
 	ErrNoBikeFound              = errors.New("gira: no bike found")
+	ErrBikeUnavailable          = errors.New("gira: bike unavailable")
+	ErrBikeUncharged            = errors.New("gira: bike uncharged")
 	ErrUnableToStartTrip        = errors.New("gira: unable to start trip")
 	ErrTripNotFound             = errors.New("gira: trip not found")
 	ErrServiceUnavailable       = errors.New("gira: service unavailable")
@@ -452,9 +454,6 @@ func convertTrip(t vaimoo.TripDetails) Trip {
 	}
 	if t.EndStation != nil {
 		res.EndLocationName = t.EndStation.Name
-		if t.EndStation.StationID != nil {
-			res.EndStation = *t.EndStation.StationID
-		}
 	}
 	return res
 }
@@ -470,33 +469,16 @@ func (c *Client) RateTrip(ctx context.Context, code TripCode, bikeName string, r
 		return fmt.Errorf("gira: rating %d out of range", rating.Rating)
 	}
 
-	// The lookup runs in its own session scope, so that a retried submission
-	// after an expired token cannot repeat a rating the backend already took.
-	var geoFence *int64
-	err = c.withSession(func(s *vaimoo.Session) error {
-		details, err := c.api.TripDetails(ctx, s, id)
-		if err != nil {
-			return err
-		}
-		if details.EndStation != nil {
-			geoFence = details.EndStation.StationID
-		}
-		return nil
-	})
-	if err != nil {
-		log.Printf("gira: rating trip %s without its end station: %v", code, err)
-	}
-
 	return c.withSession(func(s *vaimoo.Session) error {
 		return c.api.SubmitFeedback(ctx, s, vaimoo.Feedback{
 			CreateDate:      vaimoo.LocalTimestamp(time.Now()),
 			OsVersion:       "Android",
 			AppVersion:      "1.0.0",
 			Rating:          rating.Rating,
-			Comment:         []string{rating.Comment},
+			Comment:         rating.feedbackComment(),
 			ReportType:      "Opinion",
 			VehicleVisualID: bikeName,
-			GeoFenceID:      geoFence,
+			GeoFenceID:      vaimoo.ServiceAreaGeoFenceID,
 			TripID:          id,
 		})
 	})
@@ -520,6 +502,21 @@ var tripErrors = map[string]error{
 	"trip_not_found":              ErrTripNotFound,
 }
 
+// errorCodes are the numeric codes the backend refuses a request with. The ones
+// marked as seen come from the bot's own logs, the rest from the Gira+ app.
+var errorCodes = map[int]error{
+	412:   ErrBikeUnavailable,
+	1100:  ErrNoBikeFound,
+	1103:  ErrBikeUnavailable, // seen; BikeIsBrokenException, for any bike flagged unavailable
+	1113:  ErrBikeUncharged,
+	1122:  ErrBikeAlreadyInTrip,
+	1606:  ErrAlreadyHasActiveTrip, // seen; TripActiveLimitExceededException
+	1607:  ErrAlreadyHasActiveTrip,
+	1951:  ErrUnableToStartTrip, // seen on unlocks only; BadRequestException, cause unknown
+	5800:  ErrNoBikeFound,
+	16001: ErrServiceUnavailable, // seen; OpenHoursException, at night
+}
+
 // convertError maps a backend failure onto the errors the bot explains to the
 // rider.
 func convertError(err error) error {
@@ -538,6 +535,11 @@ func convertError(err error) error {
 		if apiErr.Message == key || strings.Contains(apiErr.Message, key) {
 			return mapped
 		}
+	}
+
+	// The original error stays in the chain, so that the code reaches the log.
+	if mapped, ok := errorCodes[apiErr.Code]; ok {
+		return fmt.Errorf("%w: %w", mapped, err)
 	}
 
 	switch apiErr.Status {
@@ -616,8 +618,11 @@ type innerBike struct {
 	TripErrorCode    *int    `json:"TripErrorCode"`
 }
 
+// available reports whether a rider can take the bike. One with no dock can start
+// a trip without ever being released, so it does not count.
 func (i innerBike) available() bool {
-	return i.IsAvaliable && !i.IsBooked && i.CommunicationId != ""
+	return i.IsAvaliable && !i.IsBooked && i.CommunicationId != "" &&
+		i.DockingPointVisualId != nil && *i.DockingPointVisualId != ""
 }
 
 func (i innerBike) export() Bike {

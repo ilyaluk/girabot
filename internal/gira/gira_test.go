@@ -88,6 +88,10 @@ func TestConvertError(t *testing.T) {
 			err:  &vaimoo.Error{Status: http.StatusServiceUnavailable},
 			want: ErrServiceUnavailable,
 		},
+		{name: "active trip code", err: &vaimoo.Error{Status: 400, Code: 1606}, want: ErrAlreadyHasActiveTrip},
+		{name: "unavailable bike code", err: &vaimoo.Error{Status: 400, Code: 1103}, want: ErrBikeUnavailable},
+		{name: "refused unlock code", err: &vaimoo.Error{Status: 400, Code: 1951}, want: ErrUnableToStartTrip},
+		{name: "night hours code", err: &vaimoo.Error{Status: 400, Code: 16001}, want: ErrServiceUnavailable},
 	}
 
 	for _, tt := range tests {

@@ -43,6 +43,7 @@ func (c *Client) Trips(ctx context.Context, s *Session, page, pageSize int) ([]T
 	query, err := json.Marshal(map[string]any{
 		"pageIndex": page,
 		"pageSize":  pageSize,
+		"sort":      []any{map[string]any{"field": "startDate", "dir": "desc"}},
 		"filter":    map[string]any{"filters": []any{}},
 	})
 	if err != nil {

@@ -71,6 +71,7 @@ func setupHandlers(s *server) {
 	authed.Handle("\f"+btnKeyTypeRenameFav, wrapHandler((*customContext).handleRenameFavorite))
 
 	authed.Handle("\f"+btnKeyTypeRateStar, wrapHandler((*customContext).handleRateStar))
+	authed.Handle("\f"+btnKeyTypeRateReason, wrapHandler((*customContext).handleRateReason))
 	authed.Handle("\f"+btnKeyTypeRateAddText, wrapHandler((*customContext).handleRateAddText))
 	authed.Handle("\f"+btnKeyTypeRateCommentCancel, wrapHandler((*customContext).handleCancelAddComment))
 	authed.Handle("\f"+btnKeyTypeRateSubmit, wrapHandler((*customContext).handleRateSubmit))
@@ -96,6 +97,7 @@ const (
 	btnKeyTypeRemoveFav = "remove_favorite"
 
 	btnKeyTypeRateStar          = "rate_star"
+	btnKeyTypeRateReason        = "rate_reason"
 	btnKeyTypeRateAddText       = "rate_add_text"
 	btnKeyTypeRateCommentCancel = "rate_comment_cancel"
 	btnKeyTypeRateSubmit        = "rate_submit"
@@ -456,7 +458,7 @@ func (c *customContext) handleText() error {
 		_, err := c.Bot().Edit(
 			c.getRateMsg(),
 			messageRateTrip,
-			getStarButtons(c.user.CurrentTripRating.Rating),
+			getRateButtons(c.user.CurrentTripRating),
 		)
 		return err
 	default:
@@ -1209,7 +1211,7 @@ func (c *customContext) handleSendRateMsg() error {
 	m, err := c.Bot().Send(
 		tele.ChatID(c.user.ID),
 		messageRateTrip,
-		getStarButtons(0),
+		getRateButtons(gira.TripRating{}),
 	)
 	if err != nil {
 		return err
@@ -1238,7 +1240,7 @@ func (c *customContext) handleRateStar() error {
 
 	if c.user.CurrentTripRating.Rating != rating {
 		c.user.CurrentTripRating.Rating = rating
-		if err := c.Edit(getStarButtons(rating)); err != nil {
+		if err := c.Edit(getRateButtons(c.user.CurrentTripRating)); err != nil {
 			return err
 		}
 	}
@@ -1246,12 +1248,27 @@ func (c *customContext) handleRateStar() error {
 	return c.Respond()
 }
 
-func getStarButtons(rating int) *tele.ReplyMarkup {
+func (c *customContext) handleRateReason() error {
+	cb := c.Callback()
+	if cb == nil {
+		return c.Send("No callback")
+	}
+
+	c.user.CurrentTripRating.ToggleReason(cb.Data)
+	if err := c.Edit(getRateButtons(c.user.CurrentTripRating)); err != nil {
+		return err
+	}
+	return c.Respond()
+}
+
+// getRateButtons returns the rating keyboard. A poor rating also gets a button
+// per problem; picking any is optional.
+func getRateButtons(rating gira.TripRating) *tele.ReplyMarkup {
 	rm := &tele.ReplyMarkup{}
 	var btns []tele.Btn
 	for i := 0; i < 5; i++ {
 		text := "☆"
-		if i < rating {
+		if i < rating.Rating {
 			text = "⭐️"
 		}
 		btns = append(btns, tele.Btn{
@@ -1260,8 +1277,23 @@ func getStarButtons(rating int) *tele.ReplyMarkup {
 			Data:   strconv.Itoa(i + 1),
 		})
 	}
-	rm.Inline(
-		btns,
+	rows := []tele.Row{btns}
+	if rating.Rating > 0 && rating.Rating <= gira.MaxRatingWithReasons {
+		var reasons []tele.Btn
+		for _, reason := range gira.RatingReasons {
+			text := reason.Label
+			if slices.Contains(rating.Reasons, reason.Code) {
+				text = "✅ " + text
+			}
+			reasons = append(reasons, tele.Btn{
+				Unique: btnKeyTypeRateReason,
+				Text:   text,
+				Data:   reason.Code,
+			})
+		}
+		rows = append(rows, rm.Split(2, reasons)...)
+	}
+	rows = append(rows,
 		tele.Row{
 			{
 				Unique: btnKeyTypeRateAddText,
@@ -1273,6 +1305,7 @@ func getStarButtons(rating int) *tele.ReplyMarkup {
 			},
 		},
 	)
+	rm.Inline(rows...)
 	return rm
 }
 
@@ -1294,7 +1327,7 @@ func (c *customContext) handleCancelAddComment() error {
 
 	return c.Edit(
 		messageRateTrip,
-		getStarButtons(c.user.CurrentTripRating.Rating),
+		getRateButtons(c.user.CurrentTripRating),
 	)
 }
 
@@ -1303,7 +1336,7 @@ func (c *customContext) handleRateSubmit() error {
 		return c.Edit("No last trip code, can't submit rating")
 	}
 	if c.user.CurrentTripRating.Rating == 0 {
-		return c.Edit("Please select some stars first", getStarButtons(0))
+		return c.Edit("Please select some stars first", getRateButtons(gira.TripRating{}))
 	}
 
 	err, cleanup := c.sendTyping()
@@ -1319,8 +1352,15 @@ func (c *customContext) handleRateSubmit() error {
 
 	stars := strings.Repeat("⭐️", c.user.CurrentTripRating.Rating) + strings.Repeat("☆", 5-c.user.CurrentTripRating.Rating)
 	var comment string
+	if picked := c.user.CurrentTripRating.PickedReasons(); len(picked) > 0 {
+		var labels []string
+		for _, reason := range picked {
+			labels = append(labels, reason.Label)
+		}
+		comment = "\nProblems: " + strings.Join(labels, ", ")
+	}
 	if c.user.CurrentTripRating.Comment != "" {
-		comment = fmt.Sprintf("\nComment: %s", c.user.CurrentTripRating.Comment)
+		comment += fmt.Sprintf("\nComment: %s", c.user.CurrentTripRating.Comment)
 	}
 
 	c.user.RateMessageID = ""

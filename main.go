@@ -394,11 +394,17 @@ func (s *server) onError(err error, c tele.Context) {
 			prettyErr = "Your Gira session has expired. Please re-login via /login."
 
 		case errors.Is(err, gira.ErrAlreadyHasActiveTrip):
-			prettyErr = "Gira says that you already have an active trip. This is probably their bug. " +
-				"Try unlocking bike again, or call Gira support at +351 211 163 125."
+			prettyErr = "Gira says that you already have an active trip. If you just docked a bike, " +
+				"wait a minute and try again. If that doesn't help, call Gira support at +351 211 163 125."
 
 		case errors.Is(err, gira.ErrBikeInRepair):
 			prettyErr = "Gira says that the bike is in repair. Try other one."
+
+		case errors.Is(err, gira.ErrBikeUnavailable):
+			prettyErr = "Gira says that this bike is unavailable right now. Try another one."
+
+		case errors.Is(err, gira.ErrBikeUncharged):
+			prettyErr = "The battery of this bike is too low. Try another one."
 
 		case errors.Is(err, gira.ErrNotEnoughBalance):
 			prettyErr = "You have negative balance and can't unlock the bike. " +

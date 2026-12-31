@@ -42,6 +42,10 @@ const (
 	TripErrorWatchFailed = -2
 )
 
+// finishedTripDelays are the waits between attempts to read a trip that just
+// ended. The rider sees nothing until they are over, so they stay short.
+var finishedTripDelays = []time.Duration{2 * time.Second, 3 * time.Second, 5 * time.Second}
+
 var (
 	tripWatchesCnt = promauto.NewCounter(prometheus.CounterOpts{Name: "gira_trip_watches_total"})
 	tripPollsCnt   = promauto.NewCounter(prometheus.CounterOpts{Name: "gira_trip_polls_total"})
@@ -199,7 +203,7 @@ func sameErrorCode(a, b *int) bool {
 }
 
 // finishedTrip builds the closing update, filling in cost and distance from the
-// trip history once the backend has filed the trip there.
+// trip's record. The backend takes a while to file it, so it is asked a few times.
 func (c *Client) finishedTrip(ctx context.Context, code TripCode, bike string, startDate time.Time) TripUpdate {
 	res := TripUpdate{
 		Code:      code,
@@ -209,32 +213,44 @@ func (c *Client) finishedTrip(ctx context.Context, code TripCode, bike string, s
 		EndDate:   time.Now(),
 	}
 
-	trips, err := c.GetTripHistory(ctx, 1, 10)
-	if err != nil {
-		log.Printf("gira: could not read trip history for %s: %v", code, err)
-		return res
-	}
+	for attempt := 0; ; attempt++ {
+		t, err := c.GetTrip(ctx, code)
+		// Until the trip is filed, its record is missing or incomplete.
+		if err == nil && !t.EndDate.IsZero() && t.Distance > 0 {
+			return res.withRecord(t)
+		}
 
-	for _, t := range trips {
-		if t.Code != code {
-			continue
+		if attempt == len(finishedTripDelays) {
+			if err != nil {
+				log.Printf("gira: could not read finished trip %s: %v", code, err)
+				return res
+			}
+			log.Printf("gira: finished trip %s has no distance", code)
+			return res.withRecord(t)
 		}
-		res.Cost = t.Cost
-		res.Distance = t.Distance
-		if !t.StartDate.IsZero() {
-			res.StartDate = t.StartDate
-		}
-		if !t.EndDate.IsZero() {
-			res.EndDate = t.EndDate
-		}
-		if t.BikeName != "" {
-			res.Bike = t.BikeName
-		}
-		return res
-	}
 
-	log.Printf("gira: trip %s is not in the recent history yet", code)
-	return res
+		select {
+		case <-time.After(finishedTripDelays[attempt]):
+		case <-ctx.Done():
+			return res
+		}
+	}
+}
+
+// withRecord fills in what the backend's own record of the trip knows.
+func (u TripUpdate) withRecord(t Trip) TripUpdate {
+	u.Cost = t.Cost
+	u.Distance = t.Distance
+	if !t.StartDate.IsZero() {
+		u.StartDate = t.StartDate
+	}
+	if !t.EndDate.IsZero() {
+		u.EndDate = t.EndDate
+	}
+	if t.BikeName != "" {
+		u.Bike = t.BikeName
+	}
+	return u
 }
 
 // getBikeDoc reads one bike document by the plate printed on its frame.
