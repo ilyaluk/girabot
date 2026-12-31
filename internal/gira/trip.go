@@ -46,6 +46,10 @@ const (
 // ended. The rider sees nothing until they are over, so they stay short.
 var finishedTripDelays = []time.Duration{2 * time.Second, 3 * time.Second, 5 * time.Second}
 
+// finishedTripTimeout bounds all the attempts together, as a struggling backend
+// can take most of a minute to fail a single one.
+const finishedTripTimeout = 20 * time.Second
+
 var (
 	tripWatchesCnt = promauto.NewCounter(prometheus.CounterOpts{Name: "gira_trip_watches_total"})
 	tripPollsCnt   = promauto.NewCounter(prometheus.CounterOpts{Name: "gira_trip_polls_total"})
@@ -213,20 +217,23 @@ func (c *Client) finishedTrip(ctx context.Context, code TripCode, bike string, s
 		EndDate:   time.Now(),
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, finishedTripTimeout)
+	defer cancel()
+
 	for attempt := 0; ; attempt++ {
 		t, err := c.GetTrip(ctx, code)
-		// Until the trip is filed, its record is missing or incomplete.
-		if err == nil && !t.EndDate.IsZero() && t.Distance > 0 {
-			return res.withRecord(t)
-		}
-
-		if attempt == len(finishedTripDelays) {
-			if err != nil {
-				log.Printf("gira: could not read finished trip %s: %v", code, err)
+		if err == nil {
+			// Until the trip is filed, its record is missing or incomplete.
+			res = res.withRecord(t)
+			if !t.EndDate.IsZero() && !res.StartDate.IsZero() && t.Distance > 0 {
 				return res
 			}
-			log.Printf("gira: finished trip %s has no distance", code)
-			return res.withRecord(t)
+		}
+
+		if errors.Is(err, ErrNotLoggedIn) || errors.Is(err, vaimoo.ErrInvalidRefreshToken) ||
+			attempt == len(finishedTripDelays) {
+			log.Printf("gira: record of finished trip %s is incomplete, last error: %v", code, err)
+			return res
 		}
 
 		select {
@@ -237,10 +244,15 @@ func (c *Client) finishedTrip(ctx context.Context, code TripCode, bike string, s
 	}
 }
 
-// withRecord fills in what the backend's own record of the trip knows.
+// withRecord fills in what the backend's own record of the trip knows, keeping
+// what it leaves out.
 func (u TripUpdate) withRecord(t Trip) TripUpdate {
-	u.Cost = t.Cost
-	u.Distance = t.Distance
+	if t.Cost > 0 {
+		u.Cost = t.Cost
+	}
+	if t.Distance > 0 {
+		u.Distance = t.Distance
+	}
 	if !t.StartDate.IsZero() {
 		u.StartDate = t.StartDate
 	}

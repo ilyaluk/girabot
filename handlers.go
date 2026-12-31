@@ -70,11 +70,11 @@ func setupHandlers(s *server) {
 	authed.Handle("\f"+btnKeyTypeRemoveFav, wrapHandler((*customContext).handleRemoveFavorite))
 	authed.Handle("\f"+btnKeyTypeRenameFav, wrapHandler((*customContext).handleRenameFavorite))
 
-	authed.Handle("\f"+btnKeyTypeRateStar, wrapHandler((*customContext).handleRateStar))
-	authed.Handle("\f"+btnKeyTypeRateReason, wrapHandler((*customContext).handleRateReason))
-	authed.Handle("\f"+btnKeyTypeRateAddText, wrapHandler((*customContext).handleRateAddText))
-	authed.Handle("\f"+btnKeyTypeRateCommentCancel, wrapHandler((*customContext).handleCancelAddComment))
-	authed.Handle("\f"+btnKeyTypeRateSubmit, wrapHandler((*customContext).handleRateSubmit))
+	authed.Handle("\f"+btnKeyTypeRateStar, ratingHandler((*customContext).handleRateStar))
+	authed.Handle("\f"+btnKeyTypeRateReason, ratingHandler((*customContext).handleRateReason))
+	authed.Handle("\f"+btnKeyTypeRateAddText, ratingHandler((*customContext).handleRateAddText))
+	authed.Handle("\f"+btnKeyTypeRateCommentCancel, ratingHandler((*customContext).handleCancelAddComment))
+	authed.Handle("\f"+btnKeyTypeRateSubmit, ratingHandler((*customContext).handleRateSubmit))
 }
 
 // wrapHandler wraps handler that accepts custom context to handler that accepts telebot context.
@@ -443,24 +443,29 @@ func (c *customContext) handleText() error {
 		c.user.State = UserStateLoggedIn
 		return c.Send("Favorite renamed")
 	case UserStateWaitingForRateComment:
-		c.user.CurrentTripRating.Comment = c.Text()
-		c.user.State = UserStateLoggedIn
+		return c.withRiderLock(func() error {
+			if c.user.State != UserStateWaitingForRateComment {
+				return c.Send("This rating is closed, the comment was not saved.")
+			}
+			c.user.CurrentTripRating.Comment = c.Text()
+			c.user.State = UserStateLoggedIn
 
-		// delete message with rating comment
-		if err := c.Delete(); err != nil {
+			// delete message with rating comment
+			if err := c.Delete(); err != nil {
+				return err
+			}
+
+			if err := c.Send("Thanks for the comment! Don't forget to submit the rating."); err != nil {
+				return err
+			}
+
+			_, err := c.Bot().Edit(
+				c.getRateMsg(),
+				messageRateTrip,
+				getRateButtons(c.user.CurrentTripRating),
+			)
 			return err
-		}
-
-		if err := c.Send("Thanks for the comment! Don't forget to submit the rating."); err != nil {
-			return err
-		}
-
-		_, err := c.Bot().Edit(
-			c.getRateMsg(),
-			messageRateTrip,
-			getRateButtons(c.user.CurrentTripRating),
-		)
-		return err
+		})
 	default:
 		return c.Send("Unknown state")
 	}
@@ -959,20 +964,20 @@ func (c *customContext) handleUnlockBike() error {
 		return err
 	}
 
-	// The watcher reads both of these, so they are set before it starts.
-	c.user.CurrentTripBike = bike.Name
+	// The watch reads this, so it is saved before the watch starts. The saved trip
+	// stays as it is until the new one shows up, as it may still await a rating.
 	c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
-	err = c.s.db.Model(c.user).Updates(map[string]any{
-		"current_trip_bike":       c.user.CurrentTripBike,
-		"current_trip_message_id": c.user.CurrentTripMessageID,
-	}).Error
-	if err != nil {
+	if err := c.save(); err != nil {
 		return err
 	}
 
+	// The watch outlives this handler, so it gets its own copy of the user.
+	watchUser := c.user.snapshot()
+	wc, cancel := c.s.newCustomContext(c.Context, &watchUser)
 	go func() {
-		if err := c.watchActiveTrip(true); err != nil {
-			c.Bot().OnError(fmt.Errorf("watching active trip: %v", err), c)
+		defer cancel()
+		if err := wc.watchActiveTrip(bike.Name, ""); err != nil {
+			wc.Bot().OnError(fmt.Errorf("watching active trip: %v", err), wc)
 		}
 	}()
 
@@ -1002,7 +1007,9 @@ func (c *customContext) respond() error {
 	return c.Respond()
 }
 
-func (c *customContext) watchActiveTrip(isNewTrip bool) error {
+// watchActiveTrip follows a trip until it ends. resumeCode is the trip a restart
+// left behind, or empty if the bike was just unlocked.
+func (c *customContext) watchActiveTrip(bike string, resumeCode gira.TripCode) error {
 	log.Printf("[uid:%d] watching active trip", c.user.ID)
 	// not using c.Send/Edit/etc here and in callees as it might be called upon start while reloading active trips
 
@@ -1019,26 +1026,23 @@ func (c *customContext) watchActiveTrip(isNewTrip bool) error {
 	c.s.activeTripsCancels[c.user.ID] = cancel
 	c.s.mu.Unlock()
 
-	// A watch resumed after a restart has to reconcile a trip that may already
-	// be over, which the code from the database is what identifies.
-	var resumeCode gira.TripCode
-	if !isNewTrip {
-		resumeCode = c.user.CurrentTripCode
-	}
-
-	ch := c.gira.WatchTrip(ctx, c.user.CurrentTripBike, resumeCode)
+	ch := c.gira.WatchTrip(ctx, bike, resumeCode)
 
 	// TODO: check for case with two bikes and fast return
 
-	if isNewTrip {
+	if resumeCode == "" {
 		// first channel pass -- wait for new trip
-		if err := c.waitForTripStart(ch); err != nil {
+		if err := c.waitForTripStart(ctx, ch); err != nil {
 			return err
 		}
 	}
 
 	// second channel pass -- look for current trip updates
 	for trip := range ch {
+		if ctx.Err() != nil {
+			// a newer watch took over, this update was still in the channel
+			return nil
+		}
 		log.Printf("[uid:%d] active trip update: %+v", c.user.ID, trip)
 
 		if trip.ErrorCode != 0 {
@@ -1058,12 +1062,14 @@ func (c *customContext) watchActiveTrip(isNewTrip bool) error {
 			log.Printf("[uid:%d] active trip finished: %+v", c.user.ID, trip)
 			cancel()
 
-			c.user.FinishedTrips++
-			if err := c.s.db.Model(c.user).Update("FinishedTrips", c.user.FinishedTrips).Error; err != nil {
-				return err
-			}
-
-			return c.handleSendRateMsg()
+			return c.withRiderLock(func() error {
+				c.user.FinishedTrips++
+				if c.user.CurrentTripCode != trip.Code {
+					// the next trip has started already
+					return nil
+				}
+				return c.sendRateMsg()
+			})
 		}
 	}
 
@@ -1073,8 +1079,11 @@ func (c *customContext) watchActiveTrip(isNewTrip bool) error {
 // waitForTripStart reads TripUpdates from the channel until the trip the rider
 // just unlocked shows up. It then records the trip code and sends the initial
 // message.
-func (c *customContext) waitForTripStart(ch <-chan gira.TripUpdate) error {
+func (c *customContext) waitForTripStart(ctx context.Context, ch <-chan gira.TripUpdate) error {
 	for trip := range ch {
+		if ctx.Err() != nil {
+			return nil
+		}
 		log.Printf("[uid:%d] got some current trip: %+v", c.user.ID, trip)
 
 		if trip.ErrorCode != 0 {
@@ -1088,14 +1097,18 @@ func (c *customContext) waitForTripStart(ch <-chan gira.TripUpdate) error {
 
 		log.Printf("[uid:%d] active trip started: %+v", c.user.ID, trip)
 
-		c.user.CurrentTripCode = trip.Code
-		if trip.Bike != "" {
+		err := c.withRiderLock(func() error {
+			if c.user.RateMessageID != "" {
+				// Only one trip is remembered, so the last one can't be rated any more.
+				if _, err := c.Bot().Edit(c.getRateMsg(), "The previous trip was not rated.", &tele.ReplyMarkup{}); err != nil {
+					log.Printf("[uid:%d] could not close the last rating message: %v", c.user.ID, err)
+				}
+			}
+			c.resetRating()
+			c.user.CurrentTripCode = trip.Code
 			c.user.CurrentTripBike = trip.Bike
-		}
-		err := c.s.db.Model(c.user).Updates(map[string]any{
-			"current_trip_code": trip.Code,
-			"current_trip_bike": c.user.CurrentTripBike,
-		}).Error
+			return nil
+		})
 		if err != nil {
 			return err
 		}
@@ -1126,12 +1139,8 @@ func (c *customContext) reportTripWatchFailure(trip gira.TripUpdate) error {
 		}
 	}
 
-	c.user.CurrentTripMessageID = ""
-	c.user.CurrentTripBike = ""
-	return c.s.db.Model(c.user).Updates(map[string]any{
-		"current_trip_message_id": "",
-		"current_trip_bike":       "",
-	}).Error
+	// The saved bike stays: it belongs to the saved trip, which can still be rated.
+	return c.forgetTripMessage()
 }
 
 func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
@@ -1165,6 +1174,10 @@ func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
 func (c *customContext) updateEndedTripMessage(trip gira.TripUpdate) error {
 	var details string
 
+	if !trip.StartDate.IsZero() {
+		details += fmt.Sprintf("🕑 Duration: %s\n", trip.PrettyDuration())
+	}
+
 	if trip.Distance > 0 {
 		details += fmt.Sprintf("📏 Distance: %.1f km\n", trip.Distance/1000)
 	}
@@ -1179,10 +1192,8 @@ func (c *customContext) updateEndedTripMessage(trip gira.TripUpdate) error {
 		fmt.Sprintf(
 			"Trip ended, thanks for using BetterGiraBot!\n"+
 				"🚲 Bike: %s\n"+
-				"🕑 Duration: %s\n"+
 				"%s",
 			trip.Bike,
-			trip.PrettyDuration(),
 			details,
 		),
 	); err != nil {
@@ -1190,22 +1201,78 @@ func (c *customContext) updateEndedTripMessage(trip gira.TripUpdate) error {
 	}
 
 	if err := c.Bot().Delete(c.getActiveTripMsg()); err != nil {
+		// not worth losing the rating over
+		log.Printf("[uid:%d] could not delete the trip message: %v", c.user.ID, err)
+	}
+	return c.forgetTripMessage()
+}
+
+// forgetTripMessage drops the saved trip message, unless a newer unlock has
+// replaced it already.
+func (c *customContext) forgetTripMessage() error {
+	id := c.user.CurrentTripMessageID
+	return c.withRiderLock(func() error {
+		if c.user.CurrentTripMessageID == id {
+			c.user.CurrentTripMessageID = ""
+		}
+		return nil
+	})
+}
+
+// ratingHandler wraps a handler of a rating button. It only runs for the prompt
+// of the rating that is open now, not for one left behind by an earlier trip.
+func ratingHandler(f func(cc *customContext) error) func(tele.Context) error {
+	return wrapHandler(func(c *customContext) error {
+		if c.Callback() == nil {
+			return c.Send("No callback")
+		}
+		return c.withRiderLock(func() error {
+			if c.user.CurrentTripCode == "" || strconv.Itoa(c.Message().ID) != c.user.RateMessageID {
+				if err := c.Edit(&tele.ReplyMarkup{}); err != nil {
+					log.Printf("[uid:%d] could not close an old rating message: %v", c.user.ID, err)
+				}
+				return c.Respond(&tele.CallbackResponse{Text: "This rating is closed."})
+			}
+			return f(c)
+		})
+	})
+}
+
+// editRating edits the rating message and answers the tap. Telegram refuses an
+// edit that changes nothing, which is fine here.
+func (c *customContext) editRating(what any, opts ...any) error {
+	err := c.Edit(what, opts...)
+	if err != nil && !errors.Is(err, tele.ErrSameMessageContent) && !errors.Is(err, tele.ErrMessageNotModified) {
 		return err
 	}
-	c.user.CurrentTripMessageID = ""
-
-	return nil
+	return c.Respond()
 }
 
 func (c *customContext) handleSendRateMsg() error {
+	return c.withRiderLock(func() error {
+		if c.user.CurrentTripCode == "" {
+			return c.Send("There is no finished trip to rate.")
+		}
+		if !c.user.CurrentTripRateAwaiting {
+			// Either the trip is still running, or the bot lost track of it.
+			_, err := c.gira.GetActiveTrip(c)
+			if err == nil {
+				return c.Send("You can rate the trip once it ends.")
+			}
+			if !errors.Is(err, gira.ErrNoActiveTrip) {
+				return err
+			}
+		}
+		return c.sendRateMsg()
+	})
+}
+
+// sendRateMsg opens the rating of the saved trip. Runs under withRiderLock.
+func (c *customContext) sendRateMsg() error {
 	// not using c.Send/Edit/etc as it might be called upon start while reloading active trips
 	log.Printf("[uid:%d] sending rate message", c.user.ID)
 
-	if c.user.CurrentTripCode == "" {
-		return fmt.Errorf("no saved trip code, can't rate")
-	}
-
-	c.user.CurrentTripRating = gira.TripRating{}
+	c.resetRating()
 	c.user.CurrentTripRateAwaiting = true
 
 	m, err := c.Bot().Send(
@@ -1218,47 +1285,35 @@ func (c *customContext) handleSendRateMsg() error {
 	}
 
 	c.user.RateMessageID = strconv.Itoa(m.ID)
+	return nil
+}
 
-	// this function might not called with a saved hook (from watchActiveTrip), so we need to save the user manually
-	return c.s.db.Model(c.user).
-		Update("CurrentTripRating", "{}").
-		Update("CurrentTripRateAwaiting", true).
-		Update("RateMessageID", strconv.Itoa(m.ID)).
-		Error
+// resetRating forgets the rating draft. Runs under withRiderLock.
+func (c *customContext) resetRating() {
+	c.user.CurrentTripRating = gira.TripRating{}
+	c.user.CurrentTripRateAwaiting = false
+	c.user.RateMessageID = ""
+	if c.user.State == UserStateWaitingForRateComment {
+		c.user.State = UserStateLoggedIn
+	}
 }
 
 func (c *customContext) handleRateStar() error {
-	cb := c.Callback()
-	if cb == nil {
-		return c.Send("No callback")
-	}
-
-	rating, err := strconv.Atoi(cb.Data)
+	rating, err := strconv.Atoi(c.Callback().Data)
 	if err != nil {
 		return err
 	}
 
-	if c.user.CurrentTripRating.Rating != rating {
-		c.user.CurrentTripRating.Rating = rating
-		if err := c.Edit(getRateButtons(c.user.CurrentTripRating)); err != nil {
-			return err
-		}
-	}
-
-	return c.Respond()
+	c.user.CurrentTripRating.Rating = rating
+	return c.editRating(getRateButtons(c.user.CurrentTripRating))
 }
 
 func (c *customContext) handleRateReason() error {
-	cb := c.Callback()
-	if cb == nil {
-		return c.Send("No callback")
+	// The buttons are only there for a poor rating.
+	if r := c.user.CurrentTripRating.Rating; r > 0 && r <= gira.MaxRatingWithReasons {
+		c.user.CurrentTripRating.ToggleReason(c.Callback().Data)
 	}
-
-	c.user.CurrentTripRating.ToggleReason(cb.Data)
-	if err := c.Edit(getRateButtons(c.user.CurrentTripRating)); err != nil {
-		return err
-	}
-	return c.Respond()
+	return c.editRating(getRateButtons(c.user.CurrentTripRating))
 }
 
 // getRateButtons returns the rating keyboard. A poor rating also gets a button
@@ -1316,7 +1371,7 @@ func (c *customContext) handleRateAddText() error {
 		Unique: btnKeyTypeRateCommentCancel,
 		Text:   "❌ Cancel",
 	}})
-	return c.Edit(
+	return c.editRating(
 		"Please send your comment regarding the trip",
 		rm,
 	)
@@ -1325,18 +1380,15 @@ func (c *customContext) handleRateAddText() error {
 func (c *customContext) handleCancelAddComment() error {
 	c.user.State = UserStateLoggedIn
 
-	return c.Edit(
+	return c.editRating(
 		messageRateTrip,
 		getRateButtons(c.user.CurrentTripRating),
 	)
 }
 
 func (c *customContext) handleRateSubmit() error {
-	if c.user.CurrentTripCode == "" {
-		return c.Edit("No last trip code, can't submit rating")
-	}
 	if c.user.CurrentTripRating.Rating == 0 {
-		return c.Edit("Please select some stars first", getRateButtons(gira.TripRating{}))
+		return c.editRating("Please select some stars first", getRateButtons(gira.TripRating{}))
 	}
 
 	err, cleanup := c.sendTyping()
@@ -1363,11 +1415,9 @@ func (c *customContext) handleRateSubmit() error {
 		comment += fmt.Sprintf("\nComment: %s", c.user.CurrentTripRating.Comment)
 	}
 
-	c.user.RateMessageID = ""
+	c.resetRating()
 	c.user.CurrentTripCode = ""
 	c.user.CurrentTripBike = ""
-	c.user.CurrentTripRating = gira.TripRating{}
-	c.user.CurrentTripRateAwaiting = false
 
 	// send separate message to clear annoying typing status
 	if err := c.Send(fmt.Sprint("Rating submitted, thanks!\n", stars, comment)); err != nil {

@@ -114,6 +114,8 @@ type server struct {
 	// activeTripsCancels is a map of user ID to cancel function for active trip watcher.
 	// It's used to cancel active trip watcher if for some reason two watchers are started for one user.
 	activeTripsCancels map[int64]context.CancelFunc
+	// riderLocks is a map of user ID to the lock withRiderLock holds.
+	riderLocks map[int64]*sync.Mutex
 	// lastUpdateID is a last update ID to avoid processing the same update twice.
 	lastUpdateID int
 }
@@ -139,6 +141,7 @@ func main() {
 		auth:               vaimoo.New(&http.Client{}),
 		sessionSources:     map[int64]*sessionSource{},
 		activeTripsCancels: map[int64]context.CancelFunc{},
+		riderLocks:         map[int64]*sync.Mutex{},
 	}
 
 	webhook := &tele.Webhook{
@@ -251,7 +254,9 @@ type customContext struct {
 
 	s    *server
 	user *User
-	gira *gira.Client
+	// saved is the user as last read from or written to the database.
+	saved User
+	gira  *gira.Client
 }
 
 func (s *server) checkUpdateID(upd tele.Update) (doProcess bool) {
@@ -304,18 +309,18 @@ func (s *server) addCustomContext(next tele.HandlerFunc) tele.HandlerFunc {
 			}
 		}
 
-		defer func() {
-			log.Println("saving user", filteredUser(u))
-			// update user in database with changes from handler
-			if err := s.db.Save(&u).Error; err != nil {
-				log.Println("error saving user:", err)
-			}
-		}()
-
 		log.Printf("bot call, action: '%s', user: %+v", getAction(c, u), filteredUser(u))
 
 		ctx, cancel := s.newCustomContext(c, &u)
 		defer cancel()
+
+		defer func() {
+			log.Println("saving user", filteredUser(u))
+			// update user in database with changes from handler
+			if err := ctx.save(); err != nil {
+				log.Println("error saving user:", err)
+			}
+		}()
 		return next(ctx)
 	}
 }
@@ -330,6 +335,7 @@ func (s *server) newCustomContext(c tele.Context, u *User) (*customContext, cont
 		ctx:     ctx,
 		s:       s,
 		user:    u,
+		saved:   u.snapshot(),
 		gira:    girac,
 	}, cancel
 }
@@ -460,6 +466,11 @@ func (s *server) onError(err error, c tele.Context) {
 			prettyErr = "Gira can't find this bike. Try another one."
 
 		case errors.Is(err, gira.ErrUnableToStartTrip):
+			// The cause is not understood yet, so keep an eye on these.
+			if _, err := s.bot.Send(tele.ChatID(*adminID), "unlock refused: "+adminMsg, tele.ModeMarkdown); err != nil {
+				log.Println("bot: error sending recovered error:", err)
+			}
+
 			prettyErr = "Gira could not unlock the bike. Try again, or try another one."
 
 		case errors.Is(err, gira.ErrTripNotFound):
@@ -619,7 +630,7 @@ func (s *server) loadActiveTrips() {
 			c, cancel := s.newCustomContext(s.bot.NewContext(tele.Update{}), &u)
 			go func() {
 				defer cancel()
-				if err := c.watchActiveTrip(false); err != nil {
+				if err := c.watchActiveTrip(u.CurrentTripBike, u.CurrentTripCode); err != nil {
 					s.bot.OnError(fmt.Errorf("watching active trip: %v", err), c)
 				}
 			}()

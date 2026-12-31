@@ -3,6 +3,7 @@ package gira
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"reflect"
@@ -53,6 +54,9 @@ func TestRateTripPayload(t *testing.T) {
 	}
 	if got["geoFenceId"] != 1084.0 || got["tripId"] != 123.0 || got["vehicleVisualId"] != "E0980" {
 		t.Errorf("payload = %v", got)
+	}
+	if _, err := time.Parse("2006-01-02T15:04:05.000", fmt.Sprint(got["createDate"])); err != nil {
+		t.Error(err)
 	}
 	if want := []any{"Braking issue", "Saddle issue", ""}; !reflect.DeepEqual(got["comment"], want) {
 		t.Errorf("comment = %q, want %q", got["comment"], want)
@@ -128,6 +132,24 @@ func TestFinishedTripWaitsForRecord(t *testing.T) {
 				t.Errorf("incomplete update: %+v", got)
 			}
 		})
+	}
+}
+
+func TestFinishedTripKeepsPartialRecord(t *testing.T) {
+	old := finishedTripDelays
+	finishedTripDelays = []time.Duration{0, 0}
+	defer func() { finishedTripDelays = old }()
+
+	n := 0
+	c := testClient(func(*http.Request) (int, string) {
+		if n++; n == 1 {
+			return 200, `{"tripId":123,"startDate":"2026-12-31T12:00:00","endDate":"2026-12-31T12:03:00","tripCost":1.25}`
+		}
+		return 404, `{}`
+	})
+	got := c.finishedTrip(context.Background(), "123", "E1", time.Time{})
+	if got.Cost != 1.25 || got.PrettyDuration() != "03:00" {
+		t.Errorf("lost the first record: %+v", got)
 	}
 }
 

@@ -1,7 +1,9 @@
 package gira
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -88,10 +90,6 @@ func TestConvertError(t *testing.T) {
 			err:  &vaimoo.Error{Status: http.StatusServiceUnavailable},
 			want: ErrServiceUnavailable,
 		},
-		{name: "active trip code", err: &vaimoo.Error{Status: 400, Code: 1606}, want: ErrAlreadyHasActiveTrip},
-		{name: "unavailable bike code", err: &vaimoo.Error{Status: 400, Code: 1103}, want: ErrBikeUnavailable},
-		{name: "refused unlock code", err: &vaimoo.Error{Status: 400, Code: 1951}, want: ErrUnableToStartTrip},
-		{name: "night hours code", err: &vaimoo.Error{Status: 400, Code: 16001}, want: ErrServiceUnavailable},
 	}
 
 	for _, tt := range tests {
@@ -194,5 +192,22 @@ func TestTripUpdatePrettyDuration(t *testing.T) {
 				t.Errorf("PrettyDuration() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestUnlockErrorCodes(t *testing.T) {
+	for code, want := range map[int]error{
+		1103: ErrBikeUnavailable, 1606: ErrAlreadyHasActiveTrip, 1951: ErrUnableToStartTrip, 16001: ErrServiceUnavailable,
+	} {
+		body := fmt.Sprintf(`{"responseStatus":{"errorCode":%d,"message":"SomeException"}}`, code)
+		c := testClient(func(*http.Request) (int, string) { return 400, body })
+
+		if err := c.StartTrip(context.Background(), "132E07360C"); !errors.Is(err, want) {
+			t.Errorf("unlock with %d: got %v, want %v", code, err, want)
+		}
+		// Outside of an unlock the code must reach the admin as it is.
+		if err := c.RateTrip(context.Background(), "1", "E1", TripRating{Rating: 5}); err == nil || errors.Is(err, want) {
+			t.Errorf("rating with %d: got %v", code, err)
+		}
 	}
 }

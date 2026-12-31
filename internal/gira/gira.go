@@ -87,6 +87,11 @@ func New(httpc *http.Client, sess SessionSource) *Client {
 // withSession runs f with the rider's session, retrying once with a fresh token
 // if the backend rejected the one it was given.
 func (c *Client) withSession(f func(*vaimoo.Session) error) error {
+	return convertError(c.withRawSession(f))
+}
+
+// withRawSession is withSession that leaves the backend's errors as they are.
+func (c *Client) withRawSession(f func(*vaimoo.Session) error) error {
 	if c.sess == nil {
 		return ErrNotLoggedIn
 	}
@@ -98,14 +103,14 @@ func (c *Client) withSession(f func(*vaimoo.Session) error) error {
 
 	err = f(session)
 	if !errors.Is(err, vaimoo.ErrUnauthorized) {
-		return convertError(err)
+		return err
 	}
 
 	session, refreshErr := c.sess.Session(true)
 	if refreshErr != nil {
 		return refreshErr
 	}
-	return convertError(f(session))
+	return f(session)
 }
 
 // GetClientInfo returns the rider's account, balance and subscriptions.
@@ -352,9 +357,9 @@ func (c *Client) StartTrip(ctx context.Context, commID string) error {
 	if commID == "" {
 		return ErrNoBikeFound
 	}
-	return c.withSession(func(s *vaimoo.Session) error {
+	return convertUnlockError(c.withRawSession(func(s *vaimoo.Session) error {
 		return c.api.QuickStart(ctx, s, commID)
-	})
+	}))
 }
 
 // GetActiveTrip returns the trip the rider is on, or ErrNoActiveTrip.
@@ -387,7 +392,7 @@ func convertActiveTrip(t *vaimoo.CurrentTrip) ActiveTrip {
 		res.BikeState = *t.BikePcbBikeState
 	}
 	if t.TripStartDate != nil {
-		res.StartDate, _ = time.Parse(time.RFC3339, *t.TripStartDate)
+		res.StartDate, _ = vaimoo.ParseTime(*t.TripStartDate)
 	}
 	return res
 }
@@ -458,6 +463,15 @@ func convertTrip(t vaimoo.TripDetails) Trip {
 	return res
 }
 
+// lisbonTZ is where the service runs; ratings carry its wall clock time.
+var lisbonTZ = func() *time.Location {
+	loc, err := time.LoadLocation("Europe/Lisbon")
+	if err != nil {
+		log.Fatal(err)
+	}
+	return loc
+}()
+
 // RateTrip submits a rating for a finished trip. The bike plate is part of the
 // payload, so the caller has to remember which bike the trip was on.
 func (c *Client) RateTrip(ctx context.Context, code TripCode, bikeName string, rating TripRating) error {
@@ -471,7 +485,7 @@ func (c *Client) RateTrip(ctx context.Context, code TripCode, bikeName string, r
 
 	return c.withSession(func(s *vaimoo.Session) error {
 		return c.api.SubmitFeedback(ctx, s, vaimoo.Feedback{
-			CreateDate:      vaimoo.LocalTimestamp(time.Now()),
+			CreateDate:      vaimoo.LocalTimestamp(time.Now().In(lisbonTZ)),
 			OsVersion:       "Android",
 			AppVersion:      "1.0.0",
 			Rating:          rating.Rating,
@@ -502,9 +516,9 @@ var tripErrors = map[string]error{
 	"trip_not_found":              ErrTripNotFound,
 }
 
-// errorCodes are the numeric codes the backend refuses a request with. The ones
+// unlockErrorCodes are the numeric codes the backend refuses an unlock with. The ones
 // marked as seen come from the bot's own logs, the rest from the Gira+ app.
-var errorCodes = map[int]error{
+var unlockErrorCodes = map[int]error{
 	412:   ErrBikeUnavailable,
 	1100:  ErrNoBikeFound,
 	1103:  ErrBikeUnavailable, // seen; BikeIsBrokenException, for any bike flagged unavailable
@@ -512,9 +526,22 @@ var errorCodes = map[int]error{
 	1122:  ErrBikeAlreadyInTrip,
 	1606:  ErrAlreadyHasActiveTrip, // seen; TripActiveLimitExceededException
 	1607:  ErrAlreadyHasActiveTrip,
-	1951:  ErrUnableToStartTrip, // seen on unlocks only; BadRequestException, cause unknown
+	1951:  ErrUnableToStartTrip, // seen; BadRequestException, cause unknown
 	5800:  ErrNoBikeFound,
 	16001: ErrServiceUnavailable, // seen; OpenHoursException, at night
+}
+
+// convertUnlockError is convertError for a refused unlock. The same code may
+// mean something else elsewhere: 1951 is just a bad request.
+func convertUnlockError(err error) error {
+	var apiErr *vaimoo.Error
+	if errors.As(err, &apiErr) {
+		// The original error stays in the chain, so that the code reaches the log.
+		if mapped, ok := unlockErrorCodes[apiErr.Code]; ok {
+			return fmt.Errorf("%w: %w", mapped, err)
+		}
+	}
+	return convertError(err)
 }
 
 // convertError maps a backend failure onto the errors the bot explains to the
@@ -535,11 +562,6 @@ func convertError(err error) error {
 		if apiErr.Message == key || strings.Contains(apiErr.Message, key) {
 			return mapped
 		}
-	}
-
-	// The original error stays in the chain, so that the code reaches the log.
-	if mapped, ok := errorCodes[apiErr.Code]; ok {
-		return fmt.Errorf("%w: %w", mapped, err)
 	}
 
 	switch apiErr.Status {
