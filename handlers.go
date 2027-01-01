@@ -340,20 +340,23 @@ func (c *customContext) finishLogin(session *vaimoo.Session, progress tele.Edita
 	// the ID is dropped below, so this is the last chance to delete the message
 	c.tryDeleteEmail()
 
-	switched, err := c.getSessionSource().login(session)
-	if err != nil {
-		return err
-	}
-	if switched {
-		c.cancelTripWatch()
-	}
-
+	// The lock keeps a rating of the old account from being sent as the new one.
 	// The login counts from here on, even if a message below fails.
-	err = c.withRiderLock(func() error {
+	err := c.withRiderLock(func() error {
+		switched, err := c.getSessionSource().login(session)
+		if err != nil {
+			return err
+		}
+		// The old session may be gone already, hence the saved account.
+		if c.user.GiraUserID != 0 {
+			switched = c.user.GiraUserID != session.UserID
+		}
+		c.user.GiraUserID = session.UserID
 		c.user.Email = ""
 		c.user.EmailMessageID = 0
 		c.user.State = UserStateLoggedIn
 		if switched {
+			c.cancelTripWatch()
 			c.dropTrip("You switched to another Gira account.")
 		}
 		return nil
@@ -481,18 +484,19 @@ func (c *customContext) handleText() error {
 		if utf8.RuneCountInString(name) > 2 {
 			return c.Send("Name too long, try again")
 		}
-		err := c.withRiderLock(func() error {
-			if _, ok := c.user.Favorites[c.user.EditingStationFav]; ok {
-				c.user.Favorites[c.user.EditingStationFav] = name
+		serial := c.user.EditingStationFav
+		return c.withRiderLock(func() error {
+			if c.user.State != UserStateWaitingForFavName || c.user.EditingStationFav != serial {
+				return c.Send("Something else came up, please rename the station again.")
 			}
 			c.user.EditingStationFav = ""
 			c.user.State = UserStateLoggedIn
-			return nil
+			if _, ok := c.user.Favorites[serial]; !ok {
+				return c.Send("This station is not in your favorites any more.")
+			}
+			c.user.Favorites[serial] = name
+			return c.Send("Favorite renamed")
 		})
-		if err != nil {
-			return err
-		}
-		return c.Send("Favorite renamed")
 	case UserStateWaitingForRateComment:
 		promptID := c.user.RateMessageID
 		return c.withRiderLock(func() error {
@@ -1034,9 +1038,11 @@ func (c *customContext) handleUnlockBike() error {
 
 	// The watch reads this, so it is saved before the watch starts. The saved trip
 	// stays as it is until the new one shows up, as it may still await a rating.
+	var watchCtx context.Context
+	var stopWatch context.CancelFunc
 	err = c.withRiderLock(func() error {
-		// An older watch must not take this message for its own.
-		c.cancelTripWatch()
+		// Stops an older watch, which must not take this message for its own.
+		watchCtx, stopWatch = c.newTripWatch()
 		c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
 		return nil
 	})
@@ -1047,17 +1053,21 @@ func (c *customContext) handleUnlockBike() error {
 	// The watch outlives this handler, so it gets its own copy of the user.
 	watchUser := c.user.snapshot()
 	wc, cancel := c.s.newCustomContext(c.Context, &watchUser)
+
+	// Edited before the watch starts, as it edits the same message.
+	if err := c.Edit(bikeDesc+unlockText, &tele.ReplyMarkup{}); err != nil {
+		log.Printf("[uid:%d] could not update the unlock message: %v", c.user.ID, err)
+	}
+
 	go func() {
 		defer cancel()
-		if err := wc.watchActiveTrip(bike.Name, ""); err != nil {
+		defer stopWatch()
+		if err := wc.watchActiveTrip(watchCtx, bike.Name, ""); err != nil {
 			wc.Bot().OnError(fmt.Errorf("watching active trip: %v", err), wc)
 		}
 	}()
 
-	return c.Edit(
-		bikeDesc+unlockText,
-		&tele.ReplyMarkup{},
-	)
+	return nil
 }
 
 func (c *customContext) deleteCallbackMessageWithReply() error {
@@ -1078,24 +1088,27 @@ func (c *customContext) respond() error {
 	return c.Respond()
 }
 
-// watchActiveTrip follows a trip until it ends. resumeCode is the trip a restart
-// left behind, or empty if the bike was just unlocked.
-func (c *customContext) watchActiveTrip(bike string, resumeCode gira.TripCode) error {
-	log.Printf("[uid:%d] watching active trip", c.user.ID)
-	// not using c.Send/Edit/etc here and in callees as it might be called upon start while reloading active trips
-
-	c.s.mu.Lock()
-	if oldCancel, ok := c.s.activeTripsCancels[c.user.ID]; ok {
-		// if for some reason we are already watching active trip, cancel it
-		oldCancel()
-	}
-
+// newTripWatch cancels the rider's trip watch, if there is one, and returns the
+// context for a new one.
+func (c *customContext) newTripWatch() (context.Context, context.CancelFunc) {
 	// probably no one should have trips longer than a day
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
-	defer cancel()
 
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if oldCancel, ok := c.s.activeTripsCancels[c.user.ID]; ok {
+		oldCancel()
+	}
 	c.s.activeTripsCancels[c.user.ID] = cancel
-	c.s.mu.Unlock()
+	return ctx, cancel
+}
+
+// watchActiveTrip follows a trip until it ends. ctx comes from newTripWatch.
+// resumeCode is the trip a restart left behind, or empty if the bike was just
+// unlocked.
+func (c *customContext) watchActiveTrip(ctx context.Context, bike string, resumeCode gira.TripCode) error {
+	log.Printf("[uid:%d] watching active trip", c.user.ID)
+	// not using c.Send/Edit/etc here and in callees as it might be called upon start while reloading active trips
 
 	ch := c.gira.WatchTrip(ctx, bike, resumeCode)
 

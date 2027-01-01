@@ -43,6 +43,10 @@ type User struct {
 	// State is a state of user
 	State UserState
 
+	// GiraUserID is the Gira account the rider last logged in to. The saved trip
+	// and rating belong to it. Zero if that login predates this field.
+	GiraUserID int64
+
 	Email          string
 	EmailMessageID int
 
@@ -646,12 +650,11 @@ func (s *server) refreshTokensWatcher() {
 					continue
 				}
 
-				if !s.getSessionSource(tok.ID).dropRefused() {
+				if !s.logOutRefused(tok.ID) {
 					// the rider has logged in again meanwhile
 					continue
 				}
 				s.bot.OnError(fmt.Errorf("session for %d was refused and removed: %v", tok.ID, err), nil)
-				s.db.Model(&User{}).Where("id = ?", tok.ID).Update("state", 0)
 
 				_, err = s.bot.Send(tele.ChatID(tok.ID), "Your session has expired. Please log in again via /login.")
 				if err != nil {
@@ -677,9 +680,11 @@ func (s *server) loadActiveTrips() {
 			log.Printf("starting active trip watch for %d", u.ID)
 			// empty context update, we are not using any shorthands in watchActiveTrip
 			c, cancel := s.newCustomContext(s.bot.NewContext(tele.Update{}), &u)
+			ctx, stop := c.newTripWatch()
 			go func() {
 				defer cancel()
-				if err := c.watchActiveTrip(u.CurrentTripBike, u.CurrentTripCode); err != nil {
+				defer stop()
+				if err := c.watchActiveTrip(ctx, u.CurrentTripBike, u.CurrentTripCode); err != nil {
 					s.bot.OnError(fmt.Errorf("watching active trip: %v", err), c)
 				}
 			}()
@@ -743,6 +748,26 @@ func (t *sessionSource) login(session *vaimoo.Session) (switched bool, err error
 	}
 	t.cached = session
 	return old.Session != nil && old.Session.UserID != session.UserID, nil
+}
+
+// logOutRefused logs the rider out if the backend refused their current session,
+// and reports whether it did.
+func (s *server) logOutRefused(uid int64) bool {
+	// Logins take this lock as well, so none can slip in between.
+	mu := s.riderLock(uid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !s.getSessionSource(uid).dropRefused() {
+		return false
+	}
+	// A rider who is typing in their credentials right now can go on.
+	err := s.db.Model(&User{}).Where("id = ? AND state >= ?", uid, UserStateLoggedIn).
+		Update("state", UserStateNone).Error
+	if err != nil {
+		log.Printf("could not log out %d: %v", uid, err)
+	}
+	return true
 }
 
 // dropRefused removes the session if its refresh token is the one the backend

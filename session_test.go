@@ -49,14 +49,14 @@ func TestLoginDuringRefusedRefresh(t *testing.T) {
 		switched bool
 		err      error
 	}
-	loggedIn := make(chan result)
+	loggedIn := make(chan result, 1)
 	go func() {
 		switched, err := src.login(testSession("new", 2))
 		loggedIn <- result{switched, err}
 	}()
 	select {
 	case <-loggedIn:
-		t.Error("the login did not wait for the refresh")
+		t.Fatal("the login did not wait for the refresh")
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(release)
@@ -245,5 +245,92 @@ func TestPanicSavesUnderLock(t *testing.T) {
 	}
 	if !s.riderLock(1).TryLock() {
 		t.Error("the lock is still held")
+	}
+}
+
+// Logging in to another account waits for a rating that is being sent, then
+// drops what belongs to the old account, whose session may be gone by then.
+func TestSwitchAccount(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		uid      int64
+		wantCode gira.TripCode
+	}{{"other account", 2, ""}, {"same account", 1, "10"}} {
+		t.Run(tt.name, func(t *testing.T) {
+			u := ratedUser()
+			u.GiraUserID = 1
+			s := testServer(t, u)
+			s.auth = vaimoo.New(&http.Client{})
+			watch, _ := s.testTap(t, 1, "").newTripWatch()
+
+			mu := s.riderLock(1)
+			mu.Lock() // a rating is being sent
+			c := s.testTap(t, 1, "")
+			// the status shown after the login needs the backend
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			c.ctx = ctx
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = c.finishLogin(testSession("new", tt.uid), &tele.Message{ID: 9, Chat: &tele.Chat{ID: 1}})
+			}()
+			time.Sleep(50 * time.Millisecond)
+			if _, err := s.getSessionSource(1).Session(false); !errors.Is(err, gira.ErrNotLoggedIn) {
+				t.Errorf("the login did not wait: %v", err)
+			}
+			mu.Unlock()
+			<-done
+
+			got := s.testUser(t)
+			if got.CurrentTripCode != tt.wantCode || got.GiraUserID != tt.uid || got.State != UserStateLoggedIn {
+				t.Errorf("user: %+v", got)
+			}
+			if stopped := watch.Err() != nil; stopped != (tt.wantCode == "") {
+				t.Errorf("watch stopped: %v", stopped)
+			}
+		})
+	}
+}
+
+func TestLogOutRefused(t *testing.T) {
+	for state, want := range map[UserState]UserState{
+		UserStateLoggedIn: UserStateNone, UserStateWaitingForPassword: UserStateWaitingForPassword,
+	} {
+		u := ratedUser()
+		u.State = state
+		s := testServer(t, u)
+		src := s.getSessionSource(1)
+		if _, err := src.login(testSession("old", 1)); err != nil {
+			t.Fatal(err)
+		}
+		src.refused = "old"
+		if !s.logOutRefused(1) {
+			t.Error("not logged out")
+		}
+		if got := s.testUser(t).State; got != want {
+			t.Errorf("state %v became %v, want %v", state, got, want)
+		}
+	}
+}
+
+func TestRenameFavoriteChecksTarget(t *testing.T) {
+	u := ratedUser()
+	u.State, u.EditingStationFav = UserStateWaitingForFavName, "1"
+	u.Favorites = map[gira.StationSerial]string{"1": "a", "2": "b"}
+	s := testServer(t, u)
+	c := textContext(t, s, &tele.Message{ID: 5, Text: "x"})
+	s.db.Model(&User{ID: 1}).Update("editing_station_fav", "2") // another rename was opened
+	if err := c.handleText(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.testUser(t).Favorites; got["1"] != "a" || got["2"] != "b" {
+		t.Errorf("favorites = %v", got)
+	}
+	if err := textContext(t, s, &tele.Message{ID: 6, Text: "y"}).handleText(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.testUser(t).Favorites; got["1"] != "a" || got["2"] != "y" {
+		t.Errorf("favorites = %v", got)
 	}
 }
