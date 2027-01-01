@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ilyaluk/girabot/internal/firestore"
 	"github.com/ilyaluk/girabot/internal/vaimoo"
 )
 
@@ -25,7 +26,7 @@ func (staticSession) Session(bool) (*vaimoo.Session, error) {
 }
 
 func testClient(handle func(r *http.Request) (int, string)) *Client {
-	return New(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	httpc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		status, body := handle(r)
 		return &http.Response{
 			StatusCode: status,
@@ -33,7 +34,10 @@ func testClient(handle func(r *http.Request) (int, string)) *Client {
 			Body:       io.NopCloser(strings.NewReader(body)),
 			Request:    r,
 		}, nil
-	})}, staticSession{})
+	})}
+	c := New(httpc, staticSession{})
+	c.fs = firestore.New(httpc, "test", "test")
+	return c
 }
 
 func TestRateTripPayload(t *testing.T) {
@@ -210,5 +214,45 @@ func TestWatchEndsReplacedTrip(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].Code != "123" || !got[0].Finished || got[1].Code != "123" || got[1].Distance != 2990 {
 		t.Errorf("updates: %+v", got)
+	}
+}
+
+// The bike shows the end of a trip first. The trip endpoint is asked right then,
+// and not each time the bike is looked at.
+func TestWatchFollowsBike(t *testing.T) {
+	oldActive, oldBike := tripActiveInterval, bikeInterval
+	tripActiveInterval, bikeInterval = time.Minute, 5*time.Millisecond
+	defer func() { tripActiveInterval, bikeInterval = oldActive, oldBike }()
+
+	var bikeReads, tripPolls int
+	c := testClient(func(r *http.Request) (int, string) {
+		switch {
+		case r.URL.Host == "firestore.googleapis.com":
+			bikeReads++
+			if bikeReads < 5 {
+				return 200, `[{"document":{"fields":{"TripVehicleState":{"stringValue":"UNLOCKED"},"TripId":{"integerValue":"123"}}}}]`
+			}
+			return 200, `[{"document":{"fields":{"TripVehicleState":{"stringValue":"LOCKED"},"TripId":{"nullValue":null}}}}]`
+		case r.URL.Path == "/trip/trip-details/123":
+			return 200, `{"tripId":123,"startDate":"2026-12-31T12:00:00","endDate":"2026-12-31T12:10:00","coveredDistanceInMeters":2990}`
+		}
+		tripPolls++
+		if bikeReads < 5 {
+			return 200, `{"activeTripId":123}`
+		}
+		return 200, `{"activeTripId":null}`
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var got []TripUpdate
+	for u := range c.WatchTrip(ctx, "E0980", "") {
+		got = append(got, u)
+	}
+	if len(got) != 3 || got[0].Finished || !got[1].Finished || !got[1].DetailsPending {
+		t.Errorf("updates: %+v", got)
+	}
+	if tripPolls != 2 {
+		t.Errorf("asked about the trip %d times, want 2", tripPolls)
 	}
 }

@@ -14,12 +14,19 @@ import (
 	"github.com/ilyaluk/girabot/internal/vaimoo"
 )
 
-const (
+// Variables for the tests only.
+var (
 	// tripPendingInterval is how often the backend is asked about a trip that
 	// has not started yet, tripActiveInterval how often about a running one.
 	tripPendingInterval = 3 * time.Second
 	tripActiveInterval  = 15 * time.Second
 
+	// bikeInterval is how often the bike is looked at in between, as it shows the
+	// end of a trip first.
+	bikeInterval = 3 * time.Second
+)
+
+const (
 	// tripStartTimeout is how long a bike gets to report a started trip before
 	// the unlock counts as failed.
 	tripStartTimeout = 2 * time.Minute
@@ -63,8 +70,8 @@ var (
 //
 // The backend has no push channel, so the trip endpoint is polled, and that
 // endpoint is the only thing allowed to decide whether a trip is running. The
-// bike publishes its own state to Firestore sooner, which is used to poll
-// harder around the moment it looks like the ride is over.
+// bike publishes its own state to Firestore sooner, so it is read more often, and
+// the trip is checked at once when the bike looks returned.
 //
 // bikeHint names the bike that was just unlocked, resumeCode the trip a restart
 // left behind. A finished trip is reported twice: at once with DetailsPending set,
@@ -108,32 +115,37 @@ func (c *Client) watchTrip(ctx context.Context, bikeHint string, resumeCode Trip
 		bikeErrorChanged bool
 	)
 
+	readBike := func() {
+		if bike == "" {
+			return
+		}
+		doc, found, err := c.getBikeDoc(ctx, bike)
+		switch {
+		case err != nil:
+			bikeErrors++
+			if bikeErrors == 1 {
+				log.Printf("gira: bike %s lookup failed: %v", bike, err)
+			}
+		case found:
+			bikeErrors = 0
+			if bikeErrorKnown && !sameErrorCode(bikeErrorCode, doc.TripErrorCode) {
+				// No code or a zero one means that the error was cleared.
+				bikeErrorChanged = doc.TripErrorCode != nil && *doc.TripErrorCode != 0
+				if bikeErrorChanged {
+					log.Printf("gira: bike %s reported error code %d", bike, *doc.TripErrorCode)
+				}
+			}
+			bikeErrorCode, bikeErrorKnown = doc.TripErrorCode, true
+
+			endSignalled = confirmed && doc.TripVehicleState != nil &&
+				*doc.TripVehicleState == bikeStateLocked && doc.TripId == nil
+		}
+	}
+
 	for {
 		tripPollsCnt.Inc()
 
-		if bike != "" {
-			doc, found, err := c.getBikeDoc(ctx, bike)
-			switch {
-			case err != nil:
-				bikeErrors++
-				if bikeErrors == 1 {
-					log.Printf("gira: bike %s lookup failed: %v", bike, err)
-				}
-			case found:
-				bikeErrors = 0
-				if bikeErrorKnown && !sameErrorCode(bikeErrorCode, doc.TripErrorCode) {
-					// No code or a zero one means that the error was cleared.
-					bikeErrorChanged = doc.TripErrorCode != nil && *doc.TripErrorCode != 0
-					if bikeErrorChanged {
-						log.Printf("gira: bike %s reported error code %d", bike, *doc.TripErrorCode)
-					}
-				}
-				bikeErrorCode, bikeErrorKnown = doc.TripErrorCode, true
-
-				endSignalled = confirmed && doc.TripVehicleState != nil &&
-					*doc.TripVehicleState == bikeStateLocked && doc.TripId == nil
-			}
-		}
+		readBike()
 
 		trip, err := c.GetActiveTrip(ctx)
 		switch {
@@ -205,16 +217,33 @@ func (c *Client) watchTrip(ctx context.Context, bikeHint string, resumeCode Trip
 			}
 		}
 
-		interval := tripPendingInterval
-		if confirmed && !endSignalled {
-			interval = tripActiveInterval
+		if !confirmed || endSignalled {
+			if !sleep(ctx, tripPendingInterval) {
+				return
+			}
+			continue
 		}
+		for waited := time.Duration(0); waited < tripActiveInterval && !endSignalled; waited += bikeInterval {
+			if waited > 0 {
+				readBike()
+				if endSignalled {
+					break
+				}
+			}
+			if !sleep(ctx, bikeInterval) {
+				return
+			}
+		}
+	}
+}
 
-		select {
-		case <-time.After(interval):
-		case <-ctx.Done():
-			return
-		}
+// sleep waits for d and reports whether ctx is still good.
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-time.After(d):
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
