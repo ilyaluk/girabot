@@ -61,6 +61,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// most answers carry a token.
 	log.Println("retry: req:", req.Method, req.URL.Host, req.URL.Path, len(reqBytes), "bytes")
 
+	// A POST that failed may have been carried out all the same: an unlock, a
+	// rating, a session refresh. Sending it again could do it twice.
+	retryable := req.Method == "" || req.Method == http.MethodGet || req.Method == http.MethodHead
+
 	var resp *http.Response
 
 	for i := 0; i < retryCount; i++ {
@@ -86,6 +90,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		if errors.Is(err, context.DeadlineExceeded) {
 			log.Printf("retry: num %d, request timed out(%v): %s", i, requestTimeout, err)
+			if !retryable {
+				break
+			}
 			timeoutsCnt.Inc()
 			continue
 		}
@@ -95,7 +102,7 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 		log.Println("retry: num", i, "resp:", resp.StatusCode)
 
-		if !doRetry(resp) {
+		if !retryable || !doRetry(resp) {
 			break
 		}
 

@@ -13,6 +13,8 @@ import (
 	_ "net/http/pprof" // exposed only at localhost
 	"os"
 	"os/signal"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +24,7 @@ import (
 	"gopkg.in/telebot.v3/middleware"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/ilyaluk/girabot/internal/gira"
 	"github.com/ilyaluk/girabot/internal/vaimoo"
@@ -39,6 +42,10 @@ type User struct {
 
 	// State is a state of user
 	State UserState
+
+	// GiraUserID is the Gira account the rider last logged in to. The saved trip
+	// and rating belong to it. Zero if that login predates this field.
+	GiraUserID int64
 
 	Email          string
 	EmailMessageID int
@@ -114,8 +121,10 @@ type server struct {
 	// activeTripsCancels is a map of user ID to cancel function for active trip watcher.
 	// It's used to cancel active trip watcher if for some reason two watchers are started for one user.
 	activeTripsCancels map[int64]context.CancelFunc
-	// lastUpdateID is a last update ID to avoid processing the same update twice.
-	lastUpdateID int
+	// riderLocks is a map of user ID to the lock withRiderLock holds.
+	riderLocks map[int64]*sync.Mutex
+	// recentUpdateIDs are the last updates seen, to avoid processing one twice.
+	recentUpdateIDs []int
 }
 
 var (
@@ -139,6 +148,7 @@ func main() {
 		auth:               vaimoo.New(&http.Client{}),
 		sessionSources:     map[int64]*sessionSource{},
 		activeTripsCancels: map[int64]context.CancelFunc{},
+		riderLocks:         map[int64]*sync.Mutex{},
 	}
 
 	webhook := &tele.Webhook{
@@ -172,6 +182,10 @@ func main() {
 		log.Fatal(err)
 	}
 	if err := db.AutoMigrate(&User{}, &Token{}); err != nil {
+		log.Fatal(err)
+	}
+
+	if err := fillGiraUserIDs(db); err != nil {
 		log.Fatal(err)
 	}
 
@@ -251,30 +265,43 @@ type customContext struct {
 
 	s    *server
 	user *User
-	gira *gira.Client
+	// saved is the user as last read from or written to the database.
+	saved User
+	gira  *gira.Client
 }
 
 func (s *server) checkUpdateID(upd tele.Update) (doProcess bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// The update's unique identifier. Update identifiers start from a certain
-	// positive number and increase sequentially.
-	// <...>
-	// If there are no new updates for at least a week, then identifier
-	// of the next update will be chosen randomly instead of sequentially.
-	//
-	// So, ignoring updates that are within the last 10 updates, should work fine.
-	if s.lastUpdateID-10 < upd.ID && upd.ID <= s.lastUpdateID {
+	// Telegram may deliver an update again, and not always in order, so the
+	// recent ones are remembered by ID.
+	if slices.Contains(s.recentUpdateIDs, upd.ID) {
 		return false
 	}
-	s.lastUpdateID = upd.ID
+	s.recentUpdateIDs = append(s.recentUpdateIDs, upd.ID)
+	if n := len(s.recentUpdateIDs); n > maxRecentUpdateIDs {
+		s.recentUpdateIDs = slices.Delete(s.recentUpdateIDs, 0, n-maxRecentUpdateIDs)
+	}
 	return true
 }
+
+const maxRecentUpdateIDs = 1000
 
 func (s *server) checkUpdateIDMiddleware(next tele.HandlerFunc) tele.HandlerFunc {
 	return func(c tele.Context) error {
 		if !s.checkUpdateID(c.Update()) {
+			return nil
+		}
+		return next(c)
+	}
+}
+
+// privateOnly is a middleware that ignores groups and channels: answers can hold
+// account details, and saved messages are looked up in the private chat.
+func privateOnly(next tele.HandlerFunc) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		if c.Sender() == nil || c.Chat() == nil || c.Chat().Type != tele.ChatPrivate {
 			return nil
 		}
 		return next(c)
@@ -304,18 +331,22 @@ func (s *server) addCustomContext(next tele.HandlerFunc) tele.HandlerFunc {
 			}
 		}
 
-		defer func() {
-			log.Println("saving user", filteredUser(u))
-			// update user in database with changes from handler
-			if err := s.db.Save(&u).Error; err != nil {
-				log.Println("error saving user:", err)
-			}
-		}()
-
-		log.Printf("bot call, action: '%s', user: %+v", getAction(c, u), filteredUser(u))
+		// What a text means depends on the state it arrived in, which the handler
+		// may change, so onError gets this instead of looking again.
+		action := getAction(c, u)
+		c.Set(actionKey, action)
+		log.Printf("bot call, action: '%s', user: %+v", action, filteredUser(u))
 
 		ctx, cancel := s.newCustomContext(c, &u)
 		defer cancel()
+
+		defer func() {
+			log.Println("saving user", filteredUser(u))
+			// update user in database with changes from handler
+			if err := ctx.save(); err != nil {
+				log.Println("error saving user:", err)
+			}
+		}()
 		return next(ctx)
 	}
 }
@@ -330,6 +361,7 @@ func (s *server) newCustomContext(c tele.Context, u *User) (*customContext, cont
 		ctx:     ctx,
 		s:       s,
 		user:    u,
+		saved:   u.snapshot(),
 		gira:    girac,
 	}, cancel
 }
@@ -350,6 +382,13 @@ func (s *server) onError(err error, c tele.Context) {
 		s.db.First(&u, c.Chat().ID)
 	}
 
+	action := "<unknown>"
+	if c == nil {
+		action = "<nil>"
+	} else if a, ok := c.Get(actionKey).(string); ok {
+		action = a
+	}
+
 	username := strings.ReplaceAll(u.TGUsername, "_", "\\_")
 	if username == "" {
 		username = "?"
@@ -358,7 +397,7 @@ func (s *server) onError(err error, c tele.Context) {
 		}
 	}
 
-	adminMsg := fmt.Sprintf("recovered error from @%v (`%v`): `%+v`", username, getAction(c, u), err)
+	adminMsg := fmt.Sprintf("recovered error from @%v (`%v`): `%+v`", username, action, err)
 	log.Println("bot:", adminMsg)
 
 	if u.ID != 0 {
@@ -394,11 +433,17 @@ func (s *server) onError(err error, c tele.Context) {
 			prettyErr = "Your Gira session has expired. Please re-login via /login."
 
 		case errors.Is(err, gira.ErrAlreadyHasActiveTrip):
-			prettyErr = "Gira says that you already have an active trip. This is probably their bug. " +
-				"Try unlocking bike again, or call Gira support at +351 211 163 125."
+			prettyErr = "Gira says that you already have an active trip. If you just docked a bike, " +
+				"wait a minute and try again. If that doesn't help, call Gira support at +351 211 163 125."
 
 		case errors.Is(err, gira.ErrBikeInRepair):
 			prettyErr = "Gira says that the bike is in repair. Try other one."
+
+		case errors.Is(err, gira.ErrBikeUnavailable):
+			prettyErr = "Gira says that this bike is unavailable right now. Try another one."
+
+		case errors.Is(err, gira.ErrBikeUncharged):
+			prettyErr = "The battery of this bike is too low. Try another one."
 
 		case errors.Is(err, gira.ErrNotEnoughBalance):
 			prettyErr = "You have negative balance and can't unlock the bike. " +
@@ -454,6 +499,11 @@ func (s *server) onError(err error, c tele.Context) {
 			prettyErr = "Gira can't find this bike. Try another one."
 
 		case errors.Is(err, gira.ErrUnableToStartTrip):
+			// The cause is not understood yet, so keep an eye on these.
+			if _, err := s.bot.Send(tele.ChatID(*adminID), "unlock refused: "+adminMsg, tele.ModeMarkdown); err != nil {
+				log.Println("bot: error sending recovered error:", err)
+			}
+
 			prettyErr = "Gira could not unlock the bike. Try again, or try another one."
 
 		case errors.Is(err, gira.ErrTripNotFound):
@@ -525,6 +575,9 @@ func getAction(c tele.Context, u User) string {
 	if u.State == UserStateWaitingForPassword {
 		return "<password>"
 	}
+	if c.Text() == "" {
+		return "<no text>"
+	}
 	// a /start deep link payload may hold credentials
 	if c.Message().Payload != "" && strings.HasPrefix(c.Message().Text, "/start") {
 		return "/start <payload>"
@@ -538,8 +591,26 @@ func getAction(c tele.Context, u User) string {
 		return "<credentials>"
 	}
 
-	return c.Text()
+	// Any other text may be a password sent at the wrong moment, so only what is
+	// known to be harmless is logged.
+	if safeActionRe.MatchString(c.Text()) || c.Sender().ID == *adminID {
+		return c.Text()
+	}
+	for _, row := range menu.ReplyKeyboard {
+		for _, btn := range row {
+			if btn.Text == c.Text() {
+				return c.Text()
+			}
+		}
+	}
+	return "<text>"
 }
+
+// actionKey is where the context keeps what getAction returned.
+const actionKey = "action"
+
+// safeActionRe matches station numbers and bare commands.
+var safeActionRe = regexp.MustCompile(`^(\d{1,4}|/[a-z]{1,12})$`)
 
 // refreshTokensWatcher keeps sessions alive. VAIMOO refresh tokens last five
 // days and rotate on every use, so a rider who does not open the bot for a week
@@ -583,9 +654,11 @@ func (s *server) refreshTokensWatcher() {
 					continue
 				}
 
+				if !s.logOutRefused(tok.ID) {
+					// the rider has logged in again meanwhile
+					continue
+				}
 				s.bot.OnError(fmt.Errorf("session for %d was refused and removed: %v", tok.ID, err), nil)
-				s.db.Delete(&tok)
-				s.db.Model(&User{}).Where("id = ?", tok.ID).Update("state", 0)
 
 				_, err = s.bot.Send(tele.ChatID(tok.ID), "Your session has expired. Please log in again via /login.")
 				if err != nil {
@@ -611,9 +684,11 @@ func (s *server) loadActiveTrips() {
 			log.Printf("starting active trip watch for %d", u.ID)
 			// empty context update, we are not using any shorthands in watchActiveTrip
 			c, cancel := s.newCustomContext(s.bot.NewContext(tele.Update{}), &u)
+			ctx, stop := c.newTripWatch()
 			go func() {
 				defer cancel()
-				if err := c.watchActiveTrip(false); err != nil {
+				defer stop()
+				if err := c.watchActiveTrip(ctx, u.CurrentTripBike, u.CurrentTripCode); err != nil {
 					s.bot.OnError(fmt.Errorf("watching active trip: %v", err), c)
 				}
 			}()
@@ -655,13 +730,100 @@ type sessionSource struct {
 	// refresh token and burns the old one, so a refresh that could not be saved
 	// must still be honoured here or the rider is locked out.
 	cached *vaimoo.Session
+	// refused is the last refresh token the backend turned down.
+	refused string
 }
 
-// set records a session this process just obtained by logging in.
-func (t *sessionSource) set(session *vaimoo.Session) {
+// login saves a session the rider just obtained. It waits for a refresh that is
+// under way, which would otherwise bring the old session back. switched is true
+// if the rider was logged in to another account before.
+func (t *sessionSource) login(session *vaimoo.Session) (switched bool, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+
+	var old Token
+	if err := t.db.Limit(1).Find(&old, t.uid).Error; err != nil {
+		return false, err
+	}
+
+	tok := Token{ID: t.uid, Session: session}
+	if err := t.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&tok).Error; err != nil {
+		return false, err
+	}
 	t.cached = session
+	return old.Session != nil && old.Session.UserID != session.UserID, nil
+}
+
+// fillGiraUserIDs takes the Gira accounts of riders who logged in before they were
+// saved from their sessions, which are gone once the backend refuses them.
+func fillGiraUserIDs(db *gorm.DB) error {
+	var users []User
+	if err := db.Where("gira_user_id IS NULL OR gira_user_id = 0").Find(&users).Error; err != nil {
+		return err
+	}
+	for _, u := range users {
+		var tok Token
+		if err := db.Limit(1).Find(&tok, u.ID).Error; err != nil {
+			return err
+		}
+		if tok.Session == nil || tok.Session.UserID == 0 {
+			continue
+		}
+		if err := db.Model(&User{}).Where("id = ?", u.ID).Update("gira_user_id", tok.Session.UserID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// logOutRefused logs the rider out if the backend refused their current session,
+// and reports whether it did.
+func (s *server) logOutRefused(uid int64) bool {
+	// Logins take this lock as well, so none can slip in between.
+	mu := s.riderLock(uid)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !s.getSessionSource(uid).dropRefused() {
+		return false
+	}
+	// A rider who is typing in their credentials right now can go on.
+	err := s.db.Model(&User{}).Where("id = ? AND state >= ?", uid, UserStateLoggedIn).
+		Update("state", UserStateNone).Error
+	if err != nil {
+		log.Printf("could not log out %d: %v", uid, err)
+	}
+	return true
+}
+
+// dropRefused removes the session if its refresh token is the one the backend
+// turned down, and reports whether it did.
+func (t *sessionSource) dropRefused() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	var tok Token
+	if err := t.db.First(&tok, t.uid).Error; err != nil {
+		return false
+	}
+	session := t.newest(tok.Session)
+	if session == nil || session.RefreshToken != t.refused {
+		return false
+	}
+	if err := t.db.Delete(&tok).Error; err != nil {
+		log.Printf("could not delete the refused session of %d: %v", t.uid, err)
+		return false
+	}
+	t.cached = nil
+	return true
+}
+
+// newest picks between the saved session and the one this process holds.
+func (t *sessionSource) newest(saved *vaimoo.Session) *vaimoo.Session {
+	if t.cached != nil && (saved == nil || t.cached.Expiry.After(saved.Expiry)) {
+		return t.cached
+	}
+	return saved
 }
 
 func (t *sessionSource) Session(force bool) (*vaimoo.Session, error) {
@@ -680,10 +842,7 @@ func (t *sessionSource) Session(force bool) (*vaimoo.Session, error) {
 		return nil, gira.ErrNotLoggedIn
 	}
 
-	session := tok.Session
-	if t.cached != nil && (session == nil || t.cached.Expiry.After(session.Expiry)) {
-		session = t.cached
-	}
+	session := t.newest(tok.Session)
 	if session == nil {
 		return nil, gira.ErrNotLoggedIn
 	}
@@ -695,6 +854,7 @@ func (t *sessionSource) Session(force bool) (*vaimoo.Session, error) {
 
 	if !session.RefreshValid() {
 		l.Printf("refresh token has expired")
+		t.refused = session.RefreshToken
 		return nil, vaimoo.ErrInvalidRefreshToken
 	}
 
@@ -706,6 +866,9 @@ func (t *sessionSource) Session(force bool) (*vaimoo.Session, error) {
 	newSession, err := t.auth.Refresh(ctx, session.RefreshToken)
 	if err != nil {
 		l.Printf("refresh error: %v", err)
+		if errors.Is(err, vaimoo.ErrInvalidRefreshToken) {
+			t.refused = session.RefreshToken
+		}
 		return nil, err
 	}
 	l.Printf("refreshed ok")

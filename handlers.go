@@ -22,7 +22,6 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	tele "gopkg.in/telebot.v3"
 	"gopkg.in/telebot.v3/middleware"
-	"gorm.io/gorm/clause"
 
 	"github.com/ilyaluk/girabot/internal/gira"
 	"github.com/ilyaluk/girabot/internal/vaimoo"
@@ -31,6 +30,7 @@ import (
 func setupHandlers(s *server) {
 	s.bot.Use(middleware.Recover())
 	s.bot.Use(s.checkUpdateIDMiddleware)
+	s.bot.Use(privateOnly)
 	s.bot.Use(s.addCustomContext)
 
 	s.bot.Handle("/start", wrapHandler((*customContext).handleStart))
@@ -70,10 +70,11 @@ func setupHandlers(s *server) {
 	authed.Handle("\f"+btnKeyTypeRemoveFav, wrapHandler((*customContext).handleRemoveFavorite))
 	authed.Handle("\f"+btnKeyTypeRenameFav, wrapHandler((*customContext).handleRenameFavorite))
 
-	authed.Handle("\f"+btnKeyTypeRateStar, wrapHandler((*customContext).handleRateStar))
-	authed.Handle("\f"+btnKeyTypeRateAddText, wrapHandler((*customContext).handleRateAddText))
-	authed.Handle("\f"+btnKeyTypeRateCommentCancel, wrapHandler((*customContext).handleCancelAddComment))
-	authed.Handle("\f"+btnKeyTypeRateSubmit, wrapHandler((*customContext).handleRateSubmit))
+	authed.Handle("\f"+btnKeyTypeRateStar, ratingHandler((*customContext).handleRateStar))
+	authed.Handle("\f"+btnKeyTypeRateReason, ratingHandler((*customContext).handleRateReason))
+	authed.Handle("\f"+btnKeyTypeRateAddText, ratingHandler((*customContext).handleRateAddText))
+	authed.Handle("\f"+btnKeyTypeRateCommentCancel, ratingHandler((*customContext).handleCancelAddComment))
+	authed.Handle("\f"+btnKeyTypeRateSubmit, ratingHandler((*customContext).handleRateSubmit))
 }
 
 // wrapHandler wraps handler that accepts custom context to handler that accepts telebot context.
@@ -96,6 +97,7 @@ const (
 	btnKeyTypeRemoveFav = "remove_favorite"
 
 	btnKeyTypeRateStar          = "rate_star"
+	btnKeyTypeRateReason        = "rate_reason"
 	btnKeyTypeRateAddText       = "rate_add_text"
 	btnKeyTypeRateCommentCancel = "rate_comment_cancel"
 	btnKeyTypeRateSubmit        = "rate_submit"
@@ -338,14 +340,30 @@ func (c *customContext) finishLogin(session *vaimoo.Session, progress tele.Edita
 	// the ID is dropped below, so this is the last chance to delete the message
 	c.tryDeleteEmail()
 
-	dbToken := Token{
-		ID:      c.user.ID,
-		Session: session,
-	}
-	if err := c.s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&dbToken).Error; err != nil {
+	// The lock keeps a rating of the old account from being sent as the new one.
+	// The login counts from here on, even if a message below fails.
+	err := c.withRiderLock(func() error {
+		switched, err := c.getSessionSource().login(session)
+		if err != nil {
+			return err
+		}
+		// The old session may be gone already, hence the saved account.
+		if c.user.GiraUserID != 0 {
+			switched = c.user.GiraUserID != session.UserID
+		}
+		c.user.GiraUserID = session.UserID
+		c.user.Email = ""
+		c.user.EmailMessageID = 0
+		c.user.State = UserStateLoggedIn
+		if switched {
+			c.cancelTripWatch()
+			c.dropTrip("You switched to another Gira account.")
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
-	c.getSessionSource().set(session)
 
 	if err := c.handleStatus(); err != nil {
 		return err
@@ -355,17 +373,47 @@ func (c *customContext) finishLogin(session *vaimoo.Session, progress tele.Edita
 		return err
 	}
 
-	c.user.Email = ""
-	c.user.EmailMessageID = 0
-	c.user.State = UserStateLoggedIn
-
 	if relogin {
 		return nil
 	}
 	return c.handleHelp()
 }
 
+// cancelTripWatch stops the rider's trip watch, if there is one.
+func (c *customContext) cancelTripWatch() {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if cancel, ok := c.s.activeTripsCancels[c.user.ID]; ok {
+		cancel()
+	}
+}
+
+// dropTrip forgets a trip that belongs to another Gira account, and its rating.
+// Runs under withRiderLock.
+func (c *customContext) dropTrip(reason string) {
+	if c.user.CurrentTripMessageID != "" {
+		if _, err := c.Bot().Edit(c.getActiveTripMsg(), reason+" I no longer follow this trip.", &tele.ReplyMarkup{}); err != nil {
+			log.Printf("[uid:%d] could not close the trip message: %v", c.user.ID, err)
+		}
+	}
+	if c.user.RateMessageID != "" {
+		if _, err := c.Bot().Edit(c.getRateMsg(), reason+" The trip was not rated.", &tele.ReplyMarkup{}); err != nil {
+			log.Printf("[uid:%d] could not close the rating message: %v", c.user.ID, err)
+		}
+	}
+	c.resetRating()
+	c.user.CurrentTripCode = ""
+	c.user.CurrentTripBike = ""
+	c.user.CurrentTripMessageID = ""
+}
+
 func (c *customContext) handleText() error {
+	// A station picked on the map arrives as a text sent via this bot. It is never
+	// the comment or name the bot may be waiting for.
+	if via := c.Message().Via; via != nil && via.ID == c.Bot().Me.ID && c.user.State >= UserStateLoggedIn {
+		return c.handleLoggedInText()
+	}
+
 	switch c.user.State {
 	case UserStateNone:
 		return c.handleStart()
@@ -436,29 +484,44 @@ func (c *customContext) handleText() error {
 		if utf8.RuneCountInString(name) > 2 {
 			return c.Send("Name too long, try again")
 		}
-		c.user.Favorites[c.user.EditingStationFav] = name
-		c.user.EditingStationFav = ""
-		c.user.State = UserStateLoggedIn
-		return c.Send("Favorite renamed")
+		serial := c.user.EditingStationFav
+		return c.withRiderLock(func() error {
+			if c.user.State != UserStateWaitingForFavName || c.user.EditingStationFav != serial {
+				return c.Send("Something else came up, please rename the station again.")
+			}
+			c.user.EditingStationFav = ""
+			c.user.State = UserStateLoggedIn
+			if _, ok := c.user.Favorites[serial]; !ok {
+				return c.Send("This station is not in your favorites any more.")
+			}
+			c.user.Favorites[serial] = name
+			return c.Send("Favorite renamed")
+		})
 	case UserStateWaitingForRateComment:
-		c.user.CurrentTripRating.Comment = c.Text()
-		c.user.State = UserStateLoggedIn
+		promptID := c.user.RateMessageID
+		return c.withRiderLock(func() error {
+			if c.user.State != UserStateWaitingForRateComment || c.user.RateMessageID != promptID {
+				return c.Send("This rating is closed, the comment was not saved.")
+			}
+			c.user.CurrentTripRating.Comment = c.Text()
+			c.user.State = UserStateLoggedIn
 
-		// delete message with rating comment
-		if err := c.Delete(); err != nil {
+			// delete message with rating comment
+			if err := c.Delete(); err != nil {
+				return err
+			}
+
+			if err := c.Send("Thanks for the comment! Don't forget to submit the rating."); err != nil {
+				return err
+			}
+
+			_, err := c.Bot().Edit(
+				c.getRateMsg(),
+				messageRateTrip,
+				getRateButtons(c.user.CurrentTripRating),
+			)
 			return err
-		}
-
-		if err := c.Send("Thanks for the comment! Don't forget to submit the rating."); err != nil {
-			return err
-		}
-
-		_, err := c.Bot().Edit(
-			c.getRateMsg(),
-			messageRateTrip,
-			getStarButtons(c.user.CurrentTripRating.Rating),
-		)
-		return err
+		})
 	default:
 		return c.Send("Unknown state")
 	}
@@ -540,7 +603,7 @@ func (c *customContext) handleStatus() error {
 		for _, s := range info.ActiveSubscriptions {
 			subscr += fmt.Sprintf(
 				"• %s (until %s)\n",
-				s.Name,
+				escapeMarkdown(s.Name),
 				s.ExpirationDate.Format("2006-01-02"),
 			)
 		}
@@ -617,6 +680,9 @@ func (c *customContext) sendStationLoader() (error, func()) {
 }
 
 func (c *customContext) sendTyping() (error, func()) {
+	if err := c.Notify(tele.Typing); err != nil {
+		return err, nil
+	}
 	done := make(chan struct{})
 	go func() {
 		for {
@@ -631,12 +697,14 @@ func (c *customContext) sendTyping() (error, func()) {
 			}
 		}
 	}()
-	if err := c.Notify(tele.Typing); err != nil {
-		return err, nil
-	}
 	return nil, func() {
 		close(done)
 	}
+}
+
+// escapeMarkdown escapes what Telegram's legacy Markdown gives a meaning to.
+func escapeMarkdown(s string) string {
+	return strings.NewReplacer("_", "\\_", "*", "\\*", "`", "\\`", "[", "\\[").Replace(s)
 }
 
 // sendStationList sends a list of stations to the user.
@@ -674,7 +742,7 @@ func (c *customContext) sendStationList(stations []gira.Station, loc *tele.Locat
 
 		sb.WriteString(fmt.Sprintf(
 			"• %s*%s*%s: %s\n",
-			strings.ReplaceAll(fav, "[", "\\["), // escape markdown link
+			escapeMarkdown(fav),
 			s.Number(),
 			dist,
 			s.Location(),
@@ -953,33 +1021,57 @@ func (c *customContext) handleUnlockBike() error {
 		return err
 	}
 
-	if err := c.gira.StartTrip(c, bike.CommID); err != nil {
+	// What to offer again after the trip interval limit: another bike may have been
+	// looked at since.
+	c.user.LastSelectedBikeCb = cb.Data
+
+	unlockText := "Unlocked bike, waiting for trip to start.\n" +
+		"It might take some time to physically unlock the bike."
+	if err := c.gira.StartTrip(c, bike.CommID); errors.Is(err, gira.ErrUnlockUnclear) {
+		// The watch finds out whether there is a trip.
+		log.Printf("[uid:%d] unclear unlock: %v", c.user.ID, err)
+		unlockText = "Gira did not answer properly, checking if the bike unlocked.\n" +
+			"Please don't try again yet, this can take up to 2 minutes."
+	} else if err != nil {
 		return err
 	}
 
-	// The watcher reads both of these, so they are set before it starts.
-	c.user.CurrentTripBike = bike.Name
-	c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
-	err = c.s.db.Model(c.user).Updates(map[string]any{
-		"current_trip_bike":       c.user.CurrentTripBike,
-		"current_trip_message_id": c.user.CurrentTripMessageID,
-	}).Error
+	// The watch reads this, so it is saved before the watch starts. The saved trip
+	// stays as it is until the new one shows up, as it may still await a rating.
+	var watchCtx context.Context
+	var stopWatch context.CancelFunc
+	err = c.withRiderLock(func() error {
+		c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
+		// An older watch goes on if this fails.
+		if err := c.save(); err != nil {
+			return err
+		}
+		// Stops an older watch, which must not take this message for its own.
+		watchCtx, stopWatch = c.newTripWatch()
+		return nil
+	})
 	if err != nil {
 		return err
 	}
 
+	// The watch outlives this handler, so it gets its own copy of the user.
+	watchUser := c.user.snapshot()
+	wc, cancel := c.s.newCustomContext(c.Context, &watchUser)
+
+	// Edited before the watch starts, as it edits the same message.
+	if err := c.Edit(bikeDesc+unlockText, &tele.ReplyMarkup{}); err != nil {
+		log.Printf("[uid:%d] could not update the unlock message: %v", c.user.ID, err)
+	}
+
 	go func() {
-		if err := c.watchActiveTrip(true); err != nil {
-			c.Bot().OnError(fmt.Errorf("watching active trip: %v", err), c)
+		defer cancel()
+		defer stopWatch()
+		if err := wc.watchActiveTrip(watchCtx, bike.Name, ""); err != nil {
+			wc.Bot().OnError(fmt.Errorf("watching active trip: %v", err), wc)
 		}
 	}()
 
-	return c.Edit(
-		bikeDesc+
-			"Unlocked bike, waiting for trip to start.\n"+
-			"It might take some time to physically unlock the bike.",
-		&tele.ReplyMarkup{},
-	)
+	return nil
 }
 
 func (c *customContext) deleteCallbackMessageWithReply() error {
@@ -1000,43 +1092,45 @@ func (c *customContext) respond() error {
 	return c.Respond()
 }
 
-func (c *customContext) watchActiveTrip(isNewTrip bool) error {
+// newTripWatch cancels the rider's trip watch, if there is one, and returns the
+// context for a new one.
+func (c *customContext) newTripWatch() (context.Context, context.CancelFunc) {
+	// probably no one should have trips longer than a day
+	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
+
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if oldCancel, ok := c.s.activeTripsCancels[c.user.ID]; ok {
+		oldCancel()
+	}
+	c.s.activeTripsCancels[c.user.ID] = cancel
+	return ctx, cancel
+}
+
+// watchActiveTrip follows a trip until it ends. ctx comes from newTripWatch.
+// resumeCode is the trip a restart left behind, or empty if the bike was just
+// unlocked.
+func (c *customContext) watchActiveTrip(ctx context.Context, bike string, resumeCode gira.TripCode) error {
 	log.Printf("[uid:%d] watching active trip", c.user.ID)
 	// not using c.Send/Edit/etc here and in callees as it might be called upon start while reloading active trips
 
-	c.s.mu.Lock()
-	if oldCancel, ok := c.s.activeTripsCancels[c.user.ID]; ok {
-		// if for some reason we are already watching active trip, cancel it
-		oldCancel()
-	}
-
-	// probably no one should have trips longer than a day
-	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
-	defer cancel()
-
-	c.s.activeTripsCancels[c.user.ID] = cancel
-	c.s.mu.Unlock()
-
-	// A watch resumed after a restart has to reconcile a trip that may already
-	// be over, which the code from the database is what identifies.
-	var resumeCode gira.TripCode
-	if !isNewTrip {
-		resumeCode = c.user.CurrentTripCode
-	}
-
-	ch := c.gira.WatchTrip(ctx, c.user.CurrentTripBike, resumeCode)
+	ch := c.gira.WatchTrip(ctx, bike, resumeCode)
 
 	// TODO: check for case with two bikes and fast return
 
-	if isNewTrip {
+	if resumeCode == "" {
 		// first channel pass -- wait for new trip
-		if err := c.waitForTripStart(ch); err != nil {
+		if err := c.waitForTripStart(ctx, ch); err != nil {
 			return err
 		}
 	}
 
 	// second channel pass -- look for current trip updates
 	for trip := range ch {
+		if ctx.Err() != nil {
+			// a newer watch took over, this update was still in the channel
+			return nil
+		}
 		log.Printf("[uid:%d] active trip update: %+v", c.user.ID, trip)
 
 		if trip.ErrorCode != 0 {
@@ -1048,31 +1142,87 @@ func (c *customContext) watchActiveTrip(isNewTrip bool) error {
 			continue
 		}
 
-		if err := c.updateActiveTripMessage(trip); err != nil {
-			return err
-		}
-
 		if trip.Finished {
 			log.Printf("[uid:%d] active trip finished: %+v", c.user.ID, trip)
-			cancel()
+			return c.finishTrip(trip, ch)
+		}
 
-			c.user.FinishedTrips++
-			if err := c.s.db.Model(c.user).Update("FinishedTrips", c.user.FinishedTrips).Error; err != nil {
-				return err
-			}
-
-			return c.handleSendRateMsg()
+		if err := c.updateActiveTripMessage(trip); err != nil {
+			return err
 		}
 	}
 
 	return nil
 }
 
+// finishTrip tells the rider right away that the trip is over and asks for a
+// rating, then adds the trip's details once they come through the channel.
+func (c *customContext) finishTrip(trip gira.TripUpdate, ch <-chan gira.TripUpdate) error {
+	msg, sendErr := c.Bot().Send(tele.ChatID(c.user.ID), endedTripText(trip))
+	if sendErr != nil {
+		log.Printf("[uid:%d] could not report the trip end, will try again with the details: %v", c.user.ID, sendErr)
+	}
+
+	if err := c.Bot().Delete(c.getActiveTripMsg()); err != nil {
+		// not worth losing the rating over
+		log.Printf("[uid:%d] could not delete the trip message: %v", c.user.ID, err)
+	}
+
+	err := errors.Join(c.forgetTripMessage(), c.withRiderLock(func() error {
+		c.user.FinishedTrips++
+		if c.user.CurrentTripCode != trip.Code {
+			// the next trip has started already
+			return nil
+		}
+		if c.user.CurrentTripRateAwaiting && c.user.RateMessageID != "" {
+			// the rider was faster and used /rate
+			return nil
+		}
+		return c.sendRateMsg()
+	}))
+
+	// If the details never come, this still takes back the promise of them.
+	trip.DetailsPending = false
+	for trip = range ch {
+		log.Printf("[uid:%d] finished trip details: %+v", c.user.ID, trip)
+	}
+	if trip.Cost > 0 {
+		log.Printf("last trip was not free: %+v", trip)
+	}
+	if sendErr != nil {
+		_, sendErr = c.Bot().Send(tele.ChatID(c.user.ID), endedTripText(trip))
+	} else {
+		_, sendErr = c.Bot().Edit(msg, endedTripText(trip))
+	}
+	return errors.Join(err, sendErr)
+}
+
+// endedTripText is the message about a finished trip, with the details known so far.
+func endedTripText(trip gira.TripUpdate) string {
+	text := fmt.Sprintf("Trip ended, thanks for using BetterGiraBot!\n🚲 Bike: %s\n", trip.Bike)
+	if !trip.StartDate.IsZero() {
+		text += fmt.Sprintf("🕑 Duration: %s\n", trip.PrettyDuration())
+	}
+	if trip.Distance > 0 {
+		text += fmt.Sprintf("📏 Distance: %.1f km\n", trip.Distance/1000)
+	}
+	if trip.Cost > 0 {
+		text += fmt.Sprintf("🤑 Cost: %.2f€, charged to your Gira wallet\n", trip.Cost)
+	}
+	if trip.DetailsPending {
+		text += "⏳ More details will appear here shortly.\n"
+	}
+	return text
+}
+
 // waitForTripStart reads TripUpdates from the channel until the trip the rider
 // just unlocked shows up. It then records the trip code and sends the initial
 // message.
-func (c *customContext) waitForTripStart(ch <-chan gira.TripUpdate) error {
+func (c *customContext) waitForTripStart(ctx context.Context, ch <-chan gira.TripUpdate) error {
 	for trip := range ch {
+		if ctx.Err() != nil {
+			return nil
+		}
 		log.Printf("[uid:%d] got some current trip: %+v", c.user.ID, trip)
 
 		if trip.ErrorCode != 0 {
@@ -1086,16 +1236,28 @@ func (c *customContext) waitForTripStart(ch <-chan gira.TripUpdate) error {
 
 		log.Printf("[uid:%d] active trip started: %+v", c.user.ID, trip)
 
-		c.user.CurrentTripCode = trip.Code
-		if trip.Bike != "" {
+		var superseded bool // by a newer watch, while waiting for the lock
+		err := c.withRiderLock(func() error {
+			if superseded = ctx.Err() != nil; superseded {
+				return nil
+			}
+			if c.user.RateMessageID != "" {
+				// Only one trip is remembered, so the last one can't be rated any more.
+				if _, err := c.Bot().Edit(c.getRateMsg(), "The previous trip was not rated.", &tele.ReplyMarkup{}); err != nil {
+					log.Printf("[uid:%d] could not close the last rating message: %v", c.user.ID, err)
+				}
+			}
+			c.resetRating()
+			c.user.CurrentTripCode = trip.Code
 			c.user.CurrentTripBike = trip.Bike
-		}
-		err := c.s.db.Model(c.user).Updates(map[string]any{
-			"current_trip_code": trip.Code,
-			"current_trip_bike": c.user.CurrentTripBike,
-		}).Error
+			return nil
+		})
 		if err != nil {
 			return err
+		}
+
+		if superseded {
+			return nil
 		}
 
 		// found trip, update initial message
@@ -1124,12 +1286,8 @@ func (c *customContext) reportTripWatchFailure(trip gira.TripUpdate) error {
 		}
 	}
 
-	c.user.CurrentTripMessageID = ""
-	c.user.CurrentTripBike = ""
-	return c.s.db.Model(c.user).Updates(map[string]any{
-		"current_trip_message_id": "",
-		"current_trip_bike":       "",
-	}).Error
+	// The saved bike stays: it belongs to the saved trip, which can still be rated.
+	return c.forgetTripMessage()
 }
 
 func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
@@ -1137,121 +1295,180 @@ func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
 		return c.reportTripWatchFailure(trip)
 	}
 
-	if trip.Finished {
-		return c.updateEndedTripMessage(trip)
+	text := fmt.Sprintf(
+		"*Active trip*:\n"+
+			"🚲 Bike %s\n"+
+			"🕑 Duration ≥%s\n"+
+			"\n🛟 To get Gira support, call +351 211 163 125.",
+		trip.Bike,
+		trip.PrettyDuration(),
+	)
+
+	// The watch goes on whatever happens to the message: the rider has to hear
+	// about the end of the trip.
+	id := c.user.CurrentTripMessageID
+	if id != "" {
+		_, err := c.Bot().Edit(c.getActiveTripMsg(), text, tele.ModeMarkdown)
+		if err == nil || errors.Is(err, tele.ErrSameMessageContent) || errors.Is(err, tele.ErrMessageNotModified) {
+			return nil
+		}
+		log.Printf("[uid:%d] could not update the trip message: %v", c.user.ID, err)
+		if !strings.Contains(err.Error(), "message to edit not found") {
+			return nil
+		}
 	}
 
-	_, err := c.Bot().Edit(
-		c.getActiveTripMsg(),
-		fmt.Sprintf(
-			"*Active trip*:\n"+
-				"🚲 Bike %s\n"+
-				"🕑 Duration ≥%s\n"+
-				"\n🛟 To get Gira support, call +351 211 163 125.",
-			trip.Bike,
-			trip.PrettyDuration(),
-		),
-		tele.ModeMarkdown,
-	)
-	if errors.Is(err, tele.ErrSameMessageContent) {
-		// if we got two updates at the same time, we might get this error from TG
+	m, err := c.Bot().Send(tele.ChatID(c.user.ID), text, tele.ModeMarkdown)
+	if err != nil {
+		log.Printf("[uid:%d] could not send a new trip message: %v", c.user.ID, err)
 		return nil
 	}
-	return err
+	return c.withRiderLock(func() error {
+		if c.user.CurrentTripMessageID == id {
+			c.user.CurrentTripMessageID = strconv.Itoa(m.ID)
+			return nil
+		}
+		// a newer unlock has a message of its own
+		return c.Bot().Delete(m)
+	})
 }
 
-func (c *customContext) updateEndedTripMessage(trip gira.TripUpdate) error {
-	var details string
+// forgetTripMessage drops the saved trip message, unless a newer unlock has
+// replaced it already.
+func (c *customContext) forgetTripMessage() error {
+	id := c.user.CurrentTripMessageID
+	return c.withRiderLock(func() error {
+		if c.user.CurrentTripMessageID == id {
+			c.user.CurrentTripMessageID = ""
+		}
+		return nil
+	})
+}
 
-	if trip.Distance > 0 {
-		details += fmt.Sprintf("📏 Distance: %.1f km\n", trip.Distance/1000)
-	}
+// ratingHandler wraps a handler of a rating button. It only runs for the prompt
+// of the rating that is open now, not for one left behind by an earlier trip.
+func ratingHandler(f func(cc *customContext) error) func(tele.Context) error {
+	return wrapHandler(func(c *customContext) error {
+		if c.Callback() == nil {
+			return c.Send("No callback")
+		}
+		return c.withRiderLock(func() error {
+			if c.user.State < UserStateLoggedIn {
+				// a login started after this tap was let through
+				return c.Respond(&tele.CallbackResponse{Text: "Please finish logging in first."})
+			}
+			if c.user.CurrentTripCode == "" || strconv.Itoa(c.Message().ID) != c.user.RateMessageID {
+				if err := c.Edit(&tele.ReplyMarkup{}); err != nil {
+					log.Printf("[uid:%d] could not close an old rating message: %v", c.user.ID, err)
+				}
+				return c.Respond(&tele.CallbackResponse{Text: "This rating is closed."})
+			}
+			return f(c)
+		})
+	})
+}
 
-	if trip.Cost > 0 {
-		log.Printf("last trip was not free: %+v", trip)
-		details += fmt.Sprintf("🤑 Cost: %.2f€, charged to your Gira wallet\n", trip.Cost)
-	}
-
-	if _, err := c.Bot().Send(
-		tele.ChatID(c.user.ID),
-		fmt.Sprintf(
-			"Trip ended, thanks for using BetterGiraBot!\n"+
-				"🚲 Bike: %s\n"+
-				"🕑 Duration: %s\n"+
-				"%s",
-			trip.Bike,
-			trip.PrettyDuration(),
-			details,
-		),
-	); err != nil {
+// editRating edits the rating message and answers the tap. Telegram refuses an
+// edit that changes nothing, which is fine here.
+func (c *customContext) editRating(what any, opts ...any) error {
+	err := c.Edit(what, opts...)
+	if err != nil && !errors.Is(err, tele.ErrSameMessageContent) && !errors.Is(err, tele.ErrMessageNotModified) {
 		return err
 	}
-
-	if err := c.Bot().Delete(c.getActiveTripMsg()); err != nil {
-		return err
+	if err := c.Respond(); err != nil {
+		log.Printf("[uid:%d] could not answer a rating tap: %v", c.user.ID, err)
 	}
-	c.user.CurrentTripMessageID = ""
-
 	return nil
 }
 
 func (c *customContext) handleSendRateMsg() error {
+	return c.withRiderLock(func() error {
+		if c.user.CurrentTripCode == "" {
+			return c.Send("There is no finished trip to rate.")
+		}
+		if !c.user.CurrentTripRateAwaiting {
+			// Either the trip is still running, or the bot lost track of it.
+			_, err := c.gira.GetActiveTrip(c)
+			if err == nil {
+				return c.Send("You can rate the trip once it ends.")
+			}
+			if !errors.Is(err, gira.ErrNoActiveTrip) {
+				return err
+			}
+		}
+		return c.sendRateMsg()
+	})
+}
+
+// sendRateMsg opens the rating of the saved trip. Runs under withRiderLock.
+func (c *customContext) sendRateMsg() error {
 	// not using c.Send/Edit/etc as it might be called upon start while reloading active trips
 	log.Printf("[uid:%d] sending rate message", c.user.ID)
 
-	if c.user.CurrentTripCode == "" {
-		return fmt.Errorf("no saved trip code, can't rate")
+	if !c.user.CurrentTripRateAwaiting {
+		c.resetRating()
 	}
-
-	c.user.CurrentTripRating = gira.TripRating{}
+	// Otherwise this is /rate again: the draft moves to the new message.
+	oldID, oldMsg := c.user.RateMessageID, c.getRateMsg()
 	c.user.CurrentTripRateAwaiting = true
 
 	m, err := c.Bot().Send(
 		tele.ChatID(c.user.ID),
 		messageRateTrip,
-		getStarButtons(0),
+		getRateButtons(c.user.CurrentTripRating),
 	)
 	if err != nil {
 		return err
 	}
 
 	c.user.RateMessageID = strconv.Itoa(m.ID)
+	if c.user.State == UserStateWaitingForRateComment {
+		c.user.State = UserStateLoggedIn
+	}
+	if oldID != "" {
+		if err := c.Bot().Delete(oldMsg); err != nil {
+			log.Printf("[uid:%d] could not delete the old rating message: %v", c.user.ID, err)
+		}
+	}
+	return nil
+}
 
-	// this function might not called with a saved hook (from watchActiveTrip), so we need to save the user manually
-	return c.s.db.Model(c.user).
-		Update("CurrentTripRating", "{}").
-		Update("CurrentTripRateAwaiting", true).
-		Update("RateMessageID", strconv.Itoa(m.ID)).
-		Error
+// resetRating forgets the rating draft. Runs under withRiderLock.
+func (c *customContext) resetRating() {
+	c.user.CurrentTripRating = gira.TripRating{}
+	c.user.CurrentTripRateAwaiting = false
+	c.user.RateMessageID = ""
+	if c.user.State == UserStateWaitingForRateComment {
+		c.user.State = UserStateLoggedIn
+	}
 }
 
 func (c *customContext) handleRateStar() error {
-	cb := c.Callback()
-	if cb == nil {
-		return c.Send("No callback")
-	}
-
-	rating, err := strconv.Atoi(cb.Data)
+	rating, err := strconv.Atoi(c.Callback().Data)
 	if err != nil {
 		return err
 	}
 
-	if c.user.CurrentTripRating.Rating != rating {
-		c.user.CurrentTripRating.Rating = rating
-		if err := c.Edit(getStarButtons(rating)); err != nil {
-			return err
-		}
-	}
-
-	return c.Respond()
+	c.user.CurrentTripRating.Rating = rating
+	return c.editRating(getRateButtons(c.user.CurrentTripRating))
 }
 
-func getStarButtons(rating int) *tele.ReplyMarkup {
+func (c *customContext) handleRateReason() error {
+	// The buttons are only there for a poor rating.
+	if r := c.user.CurrentTripRating.Rating; r > 0 && r <= gira.MaxRatingWithReasons {
+		c.user.CurrentTripRating.ToggleReason(c.Callback().Data)
+	}
+	return c.editRating(getRateButtons(c.user.CurrentTripRating))
+}
+
+// getRateButtons returns the rating keyboard. A poor rating also gets a button
+// per problem; picking any is optional.
+func getRateButtons(rating gira.TripRating) *tele.ReplyMarkup {
 	rm := &tele.ReplyMarkup{}
 	var btns []tele.Btn
 	for i := 0; i < 5; i++ {
 		text := "☆"
-		if i < rating {
+		if i < rating.Rating {
 			text = "⭐️"
 		}
 		btns = append(btns, tele.Btn{
@@ -1260,8 +1477,23 @@ func getStarButtons(rating int) *tele.ReplyMarkup {
 			Data:   strconv.Itoa(i + 1),
 		})
 	}
-	rm.Inline(
-		btns,
+	rows := []tele.Row{btns}
+	if rating.Rating > 0 && rating.Rating <= gira.MaxRatingWithReasons {
+		var reasons []tele.Btn
+		for _, reason := range gira.RatingReasons {
+			text := reason.Label
+			if slices.Contains(rating.Reasons, reason.Code) {
+				text = "✅ " + text
+			}
+			reasons = append(reasons, tele.Btn{
+				Unique: btnKeyTypeRateReason,
+				Text:   text,
+				Data:   reason.Code,
+			})
+		}
+		rows = append(rows, rm.Split(2, reasons)...)
+	}
+	rows = append(rows,
 		tele.Row{
 			{
 				Unique: btnKeyTypeRateAddText,
@@ -1273,37 +1505,35 @@ func getStarButtons(rating int) *tele.ReplyMarkup {
 			},
 		},
 	)
+	rm.Inline(rows...)
 	return rm
 }
 
 func (c *customContext) handleRateAddText() error {
-	c.user.State = UserStateWaitingForRateComment
 	rm := &tele.ReplyMarkup{}
 	rm.Inline(tele.Row{{
 		Unique: btnKeyTypeRateCommentCancel,
 		Text:   "❌ Cancel",
 	}})
-	return c.Edit(
-		"Please send your comment regarding the trip",
-		rm,
-	)
+	if err := c.editRating("Please send your comment regarding the trip", rm); err != nil {
+		return err
+	}
+	c.user.State = UserStateWaitingForRateComment
+	return nil
 }
 
 func (c *customContext) handleCancelAddComment() error {
 	c.user.State = UserStateLoggedIn
 
-	return c.Edit(
+	return c.editRating(
 		messageRateTrip,
-		getStarButtons(c.user.CurrentTripRating.Rating),
+		getRateButtons(c.user.CurrentTripRating),
 	)
 }
 
 func (c *customContext) handleRateSubmit() error {
-	if c.user.CurrentTripCode == "" {
-		return c.Edit("No last trip code, can't submit rating")
-	}
 	if c.user.CurrentTripRating.Rating == 0 {
-		return c.Edit("Please select some stars first", getStarButtons(0))
+		return c.editRating("Please select some stars first", getRateButtons(gira.TripRating{}))
 	}
 
 	err, cleanup := c.sendTyping()
@@ -1319,15 +1549,24 @@ func (c *customContext) handleRateSubmit() error {
 
 	stars := strings.Repeat("⭐️", c.user.CurrentTripRating.Rating) + strings.Repeat("☆", 5-c.user.CurrentTripRating.Rating)
 	var comment string
-	if c.user.CurrentTripRating.Comment != "" {
-		comment = fmt.Sprintf("\nComment: %s", c.user.CurrentTripRating.Comment)
+	if picked := c.user.CurrentTripRating.PickedReasons(); len(picked) > 0 {
+		var labels []string
+		for _, reason := range picked {
+			labels = append(labels, reason.Label)
+		}
+		comment = "\nProblems: " + strings.Join(labels, ", ")
+	}
+	if text := []rune(c.user.CurrentTripRating.Comment); len(text) > 0 {
+		// A comment can be as long as a message, leaving no room for the rest.
+		if len(text) > maxCommentEcho {
+			text = append(text[:maxCommentEcho:maxCommentEcho], '…')
+		}
+		comment += fmt.Sprintf("\nComment: %s", string(text))
 	}
 
-	c.user.RateMessageID = ""
+	c.resetRating()
 	c.user.CurrentTripCode = ""
 	c.user.CurrentTripBike = ""
-	c.user.CurrentTripRating = gira.TripRating{}
-	c.user.CurrentTripRateAwaiting = false
 
 	// send separate message to clear annoying typing status
 	if err := c.Send(fmt.Sprint("Rating submitted, thanks!\n", stars, comment)); err != nil {
@@ -1348,6 +1587,9 @@ func (c *customContext) handleRateSubmit() error {
 	return nil
 }
 
+// maxCommentEcho is how much of a comment the rating confirmation repeats.
+const maxCommentEcho = 1000
+
 const stationMaxFaves = 10
 
 func (c *customContext) handleAddFavorite() error {
@@ -1356,18 +1598,21 @@ func (c *customContext) handleAddFavorite() error {
 		return c.Send("No callback")
 	}
 
-	if len(c.user.Favorites) >= stationMaxFaves {
-		return c.Send("Too many favorites, remove some first")
-	}
-
 	serial := gira.StationSerial(cb.Data)
-	c.user.Favorites[serial] = "⭐️"
+	return c.withRiderLock(func() error {
+		if _, ok := c.user.Favorites[serial]; !ok {
+			if len(c.user.Favorites) >= stationMaxFaves {
+				return c.Send("Too many favorites, remove some first")
+			}
+			c.user.Favorites[serial] = "⭐️"
+		}
 
-	if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
-		return err
-	}
+		if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
+			return err
+		}
 
-	return c.Respond(&tele.CallbackResponse{Text: "Added to favorites"})
+		return c.Respond(&tele.CallbackResponse{Text: "Added to favorites"})
+	})
 }
 
 func (c *customContext) handleRemoveFavorite() error {
@@ -1377,13 +1622,15 @@ func (c *customContext) handleRemoveFavorite() error {
 	}
 
 	serial := gira.StationSerial(cb.Data)
-	delete(c.user.Favorites, serial)
+	return c.withRiderLock(func() error {
+		delete(c.user.Favorites, serial)
 
-	if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
-		return err
-	}
+		if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
+			return err
+		}
 
-	return c.Respond(&tele.CallbackResponse{Text: "Removed favorite"})
+		return c.Respond(&tele.CallbackResponse{Text: "Removed favorite"})
+	})
 }
 
 func (c *customContext) updateStationMsgFavoriteButtons(serial gira.StationSerial) error {
@@ -1458,13 +1705,13 @@ func (c *customContext) handleShowFavorites() error {
 		stations = append(stations, s)
 	}
 
-	if len(stations) == 0 {
-		return c.Send("None of your favorite stations are available right now")
-	}
-
 	stations = slices.DeleteFunc(stations, func(i gira.Station) bool {
 		return i.Status != gira.AssetStatusActive
 	})
+
+	if len(stations) == 0 {
+		return c.Send("None of your favorite stations are available right now")
+	}
 
 	slices.SortFunc(stations, func(i, j gira.Station) int {
 		// first. compare by their label

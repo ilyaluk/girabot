@@ -85,9 +85,8 @@ func (s *server) handleWebSelectStation(w http.ResponseWriter, r *http.Request) 
 	q := r.URL.Query()
 	stationNum := q.Get("number")
 
-	if len(stationNum) > 4 {
+	if _, err := strconv.ParseUint(stationNum, 10, 16); err != nil || len(stationNum) > 4 {
 		log.Printf("web select station: bad station number: %q", stationNum)
-		// good enough validation
 		http.Error(w, "bad station number", http.StatusBadRequest)
 		return
 	}

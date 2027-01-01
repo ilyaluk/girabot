@@ -117,11 +117,16 @@
                         "&" +
                         Telegram.WebApp.initData,
                 )
-                    .then(() => {
+                    .then((resp) => {
+                        if (!resp.ok) {
+                            throw new Error("http " + resp.status);
+                        }
                         Telegram.WebApp.close();
                     })
                     .catch((e) => {
-                        alert("Internal error.\nPlease check 'ℹ️ Status'.");
+                        alert(
+                            "Could not select the station.\nPlease open the map again.",
+                        );
                         Telegram.WebApp.close();
                     });
             });

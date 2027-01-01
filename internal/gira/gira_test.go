@@ -1,8 +1,13 @@
 package gira
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,6 +140,12 @@ func TestCorrectedBikeCount(t *testing.T) {
 	if got := corrected(station).Bikes; got != 4 {
 		t.Errorf("Bikes = %d, want the fresh 4", got)
 	}
+
+	// Nor does it come back together with the old counter.
+	station.Bikes = 3
+	if got := corrected(station).Bikes; got != 3 {
+		t.Errorf("Bikes = %d, want the fresh 3", got)
+	}
 }
 
 func TestDockOrder(t *testing.T) {
@@ -190,5 +201,57 @@ func TestTripUpdatePrettyDuration(t *testing.T) {
 				t.Errorf("PrettyDuration() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestUnlockErrorCodes(t *testing.T) {
+	for code, want := range map[int]error{
+		1078: ErrHasNoActiveSubscriptions, 1103: ErrBikeUnavailable, 1606: ErrAlreadyHasActiveTrip, 1951: ErrUnableToStartTrip, 16001: ErrServiceUnavailable,
+	} {
+		body := fmt.Sprintf(`{"responseStatus":{"errorCode":%d,"message":"SomeException"}}`, code)
+		c := testClient(func(*http.Request) (int, string) { return 400, body })
+
+		if err := c.StartTrip(context.Background(), "132E07360C"); !errors.Is(err, want) {
+			t.Errorf("unlock with %d: got %v, want %v", code, err, want)
+		}
+		// Outside of an unlock the code must reach the admin as it is.
+		if err := c.RateTrip(context.Background(), "1", "E1", TripRating{Rating: 5}); err == nil || errors.Is(err, want) {
+			t.Errorf("rating with %d: got %v", code, err)
+		}
+	}
+}
+
+type failingSession struct{}
+
+func (failingSession) Session(bool) (*vaimoo.Session, error) { return nil, vaimoo.ErrInternalServer }
+
+func TestUnlockUnclear(t *testing.T) {
+	for name, tt := range map[string]struct {
+		status int
+		err    error
+		want   bool
+	}{
+		"server error":    {status: 500, want: true},
+		"refused":         {status: 400},
+		"unlocked":        {status: 200},
+		"timeout":         {err: context.DeadlineExceeded, want: true},
+		"connection lost": {err: io.ErrUnexpectedEOF, want: true},
+		"no connection":   {err: &net.OpError{Op: "dial", Err: errors.New("refused")}},
+	} {
+		c := New(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if tt.err != nil {
+				return nil, tt.err
+			}
+			return &http.Response{StatusCode: tt.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+		})}, staticSession{})
+		if err := c.StartTrip(context.Background(), "132E07360C"); errors.Is(err, ErrUnlockUnclear) != tt.want {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+
+	// Nothing was unlocked if the session could not be refreshed.
+	c := New(&http.Client{}, failingSession{})
+	if err := c.StartTrip(context.Background(), "132E07360C"); err == nil || errors.Is(err, ErrUnlockUnclear) {
+		t.Errorf("failed refresh: got %v", err)
 	}
 }

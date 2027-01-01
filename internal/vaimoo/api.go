@@ -43,6 +43,7 @@ func (c *Client) Trips(ctx context.Context, s *Session, page, pageSize int) ([]T
 	query, err := json.Marshal(map[string]any{
 		"pageIndex": page,
 		"pageSize":  pageSize,
+		"sort":      []any{map[string]any{"field": "startDate", "dir": "desc"}},
 		"filter":    map[string]any{"filters": []any{}},
 	})
 	if err != nil {
@@ -127,7 +128,7 @@ func (c *Client) QuickStart(ctx context.Context, s *Session, communicationID str
 // LocalTimestamp renders a time the way VAIMOO expects it in a feedback
 // payload: local wall clock, no zone.
 func LocalTimestamp(t time.Time) string {
-	return t.Format(localTimeLayout)
+	return t.Format("2006-01-02T15:04:05.000")
 }
 
 const localTimeLayout = "2006-01-02T15:04:05.999999999"

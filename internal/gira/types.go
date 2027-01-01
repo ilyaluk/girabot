@@ -2,6 +2,7 @@ package gira
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -196,9 +197,6 @@ type Trip struct {
 
 	StartLocationName string
 	EndLocationName   string
-	// EndStation is the station the trip ended at, zero when unknown. Rating a
-	// trip needs it.
-	EndStation int64
 
 	// Distance is the ridden distance in meters.
 	Distance float64
@@ -210,6 +208,76 @@ type Trip struct {
 type TripRating struct {
 	Rating  int
 	Comment string
+	// Reasons are the codes of the RatingReasons the rider picked.
+	Reasons []string `json:",omitempty"`
+}
+
+// MaxRatingWithReasons is the best rating that is still asked what went wrong.
+const MaxRatingWithReasons = 3
+
+// RatingReason is a problem a rider can name in a poor rating.
+type RatingReason struct {
+	Code  string
+	Label string
+	// feedback is how the official app words the problem to the backend.
+	feedback string
+}
+
+// RatingReasons are the problems on offer, in display order.
+var RatingReasons = []RatingReason{
+	{"brakes", "Brakes", "Braking issue"},
+	{"tires", "Tires", "Deflated/flat tire"},
+	{"pedal_assist", "Pedal assist", "Pedal assist issue"},
+	{"battery", "Battery", "Battery too low"},
+	{"gears", "Gears", "Gear shifting issue"},
+	{"saddle", "Saddle", "Saddle issue"},
+	{"handlebar", "Handlebar", "Handlebar/steering issue"},
+	{"dirty", "Dirty bike", "Dirty vehicle"},
+	{"unlocking", "Unlocking", "Difficulty unlocking the bike"},
+	{"docking", "Docking", "Difficulty locking the bike"},
+}
+
+// ToggleReason picks a reason, or drops it if it was picked already.
+func (r *TripRating) ToggleReason(code string) {
+	if i := slices.Index(r.Reasons, code); i >= 0 {
+		r.Reasons = slices.Delete(slices.Clone(r.Reasons), i, i+1)
+		return
+	}
+	if slices.ContainsFunc(RatingReasons, func(rr RatingReason) bool { return rr.Code == code }) {
+		r.Reasons = append(slices.Clone(r.Reasons), code)
+	}
+}
+
+// PickedReasons returns the picked reasons in display order. A good rating has
+// none, even if some were picked before the rider added stars.
+func (r TripRating) PickedReasons() []RatingReason {
+	if r.Rating > MaxRatingWithReasons {
+		return nil
+	}
+	var res []RatingReason
+	for _, reason := range RatingReasons {
+		if slices.Contains(r.Reasons, reason.Code) {
+			res = append(res, reason)
+		}
+	}
+	return res
+}
+
+// feedbackComment lays the rating out the way the official app does: reasons
+// first, or an empty entry when there are none, then the comment.
+func (r TripRating) feedbackComment() []string {
+	var res []string
+	for _, reason := range r.PickedReasons() {
+		res = append(res, reason.feedback)
+	}
+	comment := strings.TrimSpace(r.Comment)
+	if len(res) == 0 {
+		res = []string{""}
+		if comment == "" {
+			return res
+		}
+	}
+	return append(res, comment)
 }
 
 // ActiveTrip is a trip in progress.
@@ -232,6 +300,10 @@ type TripUpdate struct {
 
 	Cost     float64
 	Distance float64
+
+	// DetailsPending is set on a finished trip whose record is still being
+	// looked up. Another finished update follows.
+	DetailsPending bool
 
 	// ErrorCode is non-zero when the trip could not be started.
 	ErrorCode int

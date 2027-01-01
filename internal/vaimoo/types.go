@@ -98,7 +98,7 @@ type Feedback struct {
 	Comment         []string `json:"comment"`
 	ReportType      string   `json:"reportType"`
 	VehicleVisualID string   `json:"vehicleVisualId"`
-	GeoFenceID      *int64   `json:"geoFenceId"`
+	GeoFenceID      int64    `json:"geoFenceId"`
 	TripID          int64    `json:"tripId"`
 }
 

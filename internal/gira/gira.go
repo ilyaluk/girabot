@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -47,6 +48,8 @@ var (
 	ErrHasNoActiveSubscriptions = errors.New("gira: has no active subscriptions")
 	ErrBikeAlreadyInTrip        = errors.New("gira: bike already in trip")
 	ErrNoBikeFound              = errors.New("gira: no bike found")
+	ErrBikeUnavailable          = errors.New("gira: bike unavailable")
+	ErrBikeUncharged            = errors.New("gira: bike uncharged")
 	ErrUnableToStartTrip        = errors.New("gira: unable to start trip")
 	ErrTripNotFound             = errors.New("gira: trip not found")
 	ErrServiceUnavailable       = errors.New("gira: service unavailable")
@@ -85,6 +88,11 @@ func New(httpc *http.Client, sess SessionSource) *Client {
 // withSession runs f with the rider's session, retrying once with a fresh token
 // if the backend rejected the one it was given.
 func (c *Client) withSession(f func(*vaimoo.Session) error) error {
+	return convertError(c.withRawSession(f))
+}
+
+// withRawSession is withSession that leaves the backend's errors as they are.
+func (c *Client) withRawSession(f func(*vaimoo.Session) error) error {
 	if c.sess == nil {
 		return ErrNotLoggedIn
 	}
@@ -96,14 +104,14 @@ func (c *Client) withSession(f func(*vaimoo.Session) error) error {
 
 	err = f(session)
 	if !errors.Is(err, vaimoo.ErrUnauthorized) {
-		return convertError(err)
+		return err
 	}
 
 	session, refreshErr := c.sess.Session(true)
 	if refreshErr != nil {
 		return refreshErr
 	}
-	return convertError(f(session))
+	return f(session)
 }
 
 // GetClientInfo returns the rider's account, balance and subscriptions.
@@ -172,6 +180,8 @@ var (
 	stationCacheMu sync.Mutex
 	stationCache   = map[StationSerial]Station{}
 	observedBikes  = map[StationSerial]observedCount{}
+	// stationCacheFull is set once the cache holds the whole station list.
+	stationCacheFull bool
 )
 
 // observedCount remembers how many bikes a station really offered when its own
@@ -190,8 +200,13 @@ type observedCount struct {
 // stationCache holds stations exactly as published, so the correction is applied
 // on the way out rather than on the way in. The caller must hold stationCacheMu.
 func corrected(s Station) Station {
-	if observed, ok := observedBikes[s.Serial]; ok && observed.serverBikes == s.Bikes {
-		s.Bikes = observed.bikes
+	if observed, ok := observedBikes[s.Serial]; ok {
+		if observed.serverBikes == s.Bikes {
+			s.Bikes = observed.bikes
+		} else {
+			// Out of date for good, even if the counter comes back to this value.
+			delete(observedBikes, s.Serial)
+		}
 	}
 	return s
 }
@@ -217,6 +232,7 @@ func (c *Client) GetStations(ctx context.Context) ([]Station, error) {
 	stationCacheMu.Lock()
 	defer stationCacheMu.Unlock()
 	stationCache = make(map[StationSerial]Station, len(res))
+	stationCacheFull = true
 	for i, s := range res {
 		stationCache[s.Serial] = s
 		res[i] = corrected(s)
@@ -258,7 +274,7 @@ func (c *Client) GetStation(ctx context.Context, serial StationSerial) (Station,
 func (c *Client) GetStationCached(ctx context.Context, serial StationSerial) (Station, error) {
 	stationCacheMu.Lock()
 	station, ok := stationCache[serial]
-	empty := len(stationCache) == 0
+	full := stationCacheFull
 	if ok {
 		station = corrected(station)
 	}
@@ -267,7 +283,7 @@ func (c *Client) GetStationCached(ctx context.Context, serial StationSerial) (St
 	if ok {
 		return station, nil
 	}
-	if !empty {
+	if full {
 		return Station{}, fmt.Errorf("gira: station %s not found in cache", serial)
 	}
 
@@ -350,9 +366,9 @@ func (c *Client) StartTrip(ctx context.Context, commID string) error {
 	if commID == "" {
 		return ErrNoBikeFound
 	}
-	return c.withSession(func(s *vaimoo.Session) error {
-		return c.api.QuickStart(ctx, s, commID)
-	})
+	return convertUnlockError(c.withRawSession(func(s *vaimoo.Session) error {
+		return markUnclear(c.api.QuickStart(ctx, s, commID))
+	}))
 }
 
 // GetActiveTrip returns the trip the rider is on, or ErrNoActiveTrip.
@@ -385,7 +401,7 @@ func convertActiveTrip(t *vaimoo.CurrentTrip) ActiveTrip {
 		res.BikeState = *t.BikePcbBikeState
 	}
 	if t.TripStartDate != nil {
-		res.StartDate, _ = time.Parse(time.RFC3339, *t.TripStartDate)
+		res.StartDate, _ = vaimoo.ParseTime(*t.TripStartDate)
 	}
 	return res
 }
@@ -452,12 +468,18 @@ func convertTrip(t vaimoo.TripDetails) Trip {
 	}
 	if t.EndStation != nil {
 		res.EndLocationName = t.EndStation.Name
-		if t.EndStation.StationID != nil {
-			res.EndStation = *t.EndStation.StationID
-		}
 	}
 	return res
 }
+
+// lisbonTZ is where the service runs; ratings carry its wall clock time.
+var lisbonTZ = func() *time.Location {
+	loc, err := time.LoadLocation("Europe/Lisbon")
+	if err != nil {
+		log.Fatal(err)
+	}
+	return loc
+}()
 
 // RateTrip submits a rating for a finished trip. The bike plate is part of the
 // payload, so the caller has to remember which bike the trip was on.
@@ -470,33 +492,16 @@ func (c *Client) RateTrip(ctx context.Context, code TripCode, bikeName string, r
 		return fmt.Errorf("gira: rating %d out of range", rating.Rating)
 	}
 
-	// The lookup runs in its own session scope, so that a retried submission
-	// after an expired token cannot repeat a rating the backend already took.
-	var geoFence *int64
-	err = c.withSession(func(s *vaimoo.Session) error {
-		details, err := c.api.TripDetails(ctx, s, id)
-		if err != nil {
-			return err
-		}
-		if details.EndStation != nil {
-			geoFence = details.EndStation.StationID
-		}
-		return nil
-	})
-	if err != nil {
-		log.Printf("gira: rating trip %s without its end station: %v", code, err)
-	}
-
 	return c.withSession(func(s *vaimoo.Session) error {
 		return c.api.SubmitFeedback(ctx, s, vaimoo.Feedback{
-			CreateDate:      vaimoo.LocalTimestamp(time.Now()),
+			CreateDate:      vaimoo.LocalTimestamp(time.Now().In(lisbonTZ)),
 			OsVersion:       "Android",
 			AppVersion:      "1.0.0",
 			Rating:          rating.Rating,
-			Comment:         []string{rating.Comment},
+			Comment:         rating.feedbackComment(),
 			ReportType:      "Opinion",
 			VehicleVisualID: bikeName,
-			GeoFenceID:      geoFence,
+			GeoFenceID:      vaimoo.ServiceAreaGeoFenceID,
 			TripID:          id,
 		})
 	})
@@ -518,6 +523,53 @@ var tripErrors = map[string]error{
 	"no_bike_found":               ErrNoBikeFound,
 	"unable_to_start_trip":        ErrUnableToStartTrip,
 	"trip_not_found":              ErrTripNotFound,
+}
+
+// ErrUnlockUnclear means that an unlock was sent, but the backend gave no proper
+// answer, so the bike may be unlocked all the same.
+var ErrUnlockUnclear = errors.New("gira: no clear answer to the unlock")
+
+// markUnclear adds ErrUnlockUnclear to an error of the unlock request itself,
+// unless the backend refused it or never got it.
+func markUnclear(err error) error {
+	var apiErr *vaimoo.Error
+	var opErr *net.OpError
+	switch {
+	case err == nil, errors.As(err, &apiErr), errors.Is(err, vaimoo.ErrUnauthorized):
+		return err
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrUnlockUnclear, err)
+}
+
+// unlockErrorCodes are the numeric codes the backend refuses an unlock with. The ones
+// marked as seen come from the bot's own logs, the rest from the Gira+ app.
+var unlockErrorCodes = map[int]error{
+	412:   ErrBikeUnavailable,
+	1078:  ErrHasNoActiveSubscriptions, // seen; UserHasNoActiveSubcriptionException
+	1100:  ErrNoBikeFound,
+	1103:  ErrBikeUnavailable, // seen; BikeIsBrokenException, for any bike flagged unavailable
+	1113:  ErrBikeUncharged,
+	1122:  ErrBikeAlreadyInTrip,
+	1606:  ErrAlreadyHasActiveTrip, // seen; TripActiveLimitExceededException
+	1607:  ErrAlreadyHasActiveTrip,
+	1951:  ErrUnableToStartTrip, // seen; BadRequestException, cause unknown
+	5800:  ErrNoBikeFound,
+	16001: ErrServiceUnavailable, // seen; OpenHoursException, at night
+}
+
+// convertUnlockError is convertError for a refused unlock. The same code may
+// mean something else elsewhere: 1951 is just a bad request.
+func convertUnlockError(err error) error {
+	var apiErr *vaimoo.Error
+	if errors.As(err, &apiErr) {
+		// The original error stays in the chain, so that the code reaches the log.
+		if mapped, ok := unlockErrorCodes[apiErr.Code]; ok {
+			return fmt.Errorf("%w: %w", mapped, err)
+		}
+	}
+	return convertError(err)
 }
 
 // convertError maps a backend failure onto the errors the bot explains to the
@@ -616,8 +668,11 @@ type innerBike struct {
 	TripErrorCode    *int    `json:"TripErrorCode"`
 }
 
+// available reports whether a rider can take the bike. One with no dock can start
+// a trip without ever being released, so it does not count.
 func (i innerBike) available() bool {
-	return i.IsAvaliable && !i.IsBooked && i.CommunicationId != ""
+	return i.IsAvaliable && !i.IsBooked && i.CommunicationId != "" &&
+		i.DockingPointVisualId != nil && *i.DockingPointVisualId != ""
 }
 
 func (i innerBike) export() Bike {

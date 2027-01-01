@@ -21,6 +21,11 @@ import (
 )
 
 const (
+	// ServiceAreaGeoFenceID is the "Gira Lisboa Operação" geofence. The official
+	// app names it in trip ratings. Ratings sent with a station id instead were
+	// all refused with a RepairCannotCreateException (14002).
+	ServiceAreaGeoFenceID = 1084
+
 	// BaseURL is the VAIMOO API that serves trips, the wallet and the account.
 	BaseURL = "https://emel-consumerapp.vaimoo.com/"
 	// EmelLoginURL is the EMEL identity provider that owns the credentials.
