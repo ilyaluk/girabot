@@ -42,13 +42,16 @@ const (
 	TripErrorWatchFailed = -2
 )
 
-// finishedTripDelays are the waits between attempts to read a trip that just
-// ended. The rider sees nothing until they are over, so they stay short.
-var finishedTripDelays = []time.Duration{2 * time.Second, 3 * time.Second, 5 * time.Second}
+// finishedTripDelays are the waits between attempts to read the record of a trip
+// that just ended. The rider knows about the end by then, so there is no rush.
+var finishedTripDelays = []time.Duration{
+	2 * time.Second, 3 * time.Second, 5 * time.Second,
+	10 * time.Second, 20 * time.Second, 20 * time.Second,
+}
 
 // finishedTripTimeout bounds all the attempts together, as a struggling backend
 // can take most of a minute to fail a single one.
-const finishedTripTimeout = 20 * time.Second
+const finishedTripTimeout = 90 * time.Second
 
 var (
 	tripWatchesCnt = promauto.NewCounter(prometheus.CounterOpts{Name: "gira_trip_watches_total"})
@@ -64,8 +67,9 @@ var (
 // harder around the moment it looks like the ride is over.
 //
 // bikeHint names the bike that was just unlocked, resumeCode the trip a restart
-// left behind. The last update on the returned channel is always either a
-// finished trip or an ErrorCode, and the channel is closed after it.
+// left behind. A finished trip is reported twice: at once with DetailsPending set,
+// then with what its record says. The last update on the returned channel is
+// either that or an ErrorCode, unless ctx ends first. The channel is then closed.
 func (c *Client) WatchTrip(ctx context.Context, bikeHint string, resumeCode TripCode) <-chan TripUpdate {
 	tripWatchesCnt.Inc()
 	ch := make(chan TripUpdate, 16)
@@ -151,12 +155,12 @@ func (c *Client) watchTrip(ctx context.Context, bikeHint string, resumeCode Trip
 			switch {
 			case confirmed:
 				log.Printf("gira: trip %s ended", code)
-				send(c.finishedTrip(ctx, code, bike, startDate))
+				c.sendFinishedTrip(ctx, code, bike, startDate, send)
 				return
 
 			case resumeCode != "":
 				log.Printf("gira: trip %s ended while the bot was away", resumeCode)
-				send(c.finishedTrip(ctx, resumeCode, bike, startDate))
+				c.sendFinishedTrip(ctx, resumeCode, bike, startDate, send)
 				return
 
 			case bikeErrorChanged && bikeErrorCode != nil:
@@ -206,16 +210,28 @@ func sameErrorCode(a, b *int) bool {
 	return *a == *b
 }
 
-// finishedTrip builds the closing update, filling in cost and distance from the
-// trip's record. The backend takes a while to file it, so it is asked a few times.
-func (c *Client) finishedTrip(ctx context.Context, code TripCode, bike string, startDate time.Time) TripUpdate {
-	res := TripUpdate{
+// sendFinishedTrip reports the end of a trip right away, as the rider may be
+// waiting at the station to know that the bike was returned. The details follow.
+func (c *Client) sendFinishedTrip(ctx context.Context, code TripCode, bike string, startDate time.Time, send func(TripUpdate)) {
+	trip := TripUpdate{
 		Code:      code,
 		Bike:      bike,
 		Finished:  true,
 		StartDate: startDate,
 		EndDate:   time.Now(),
 	}
+
+	pending := trip
+	pending.DetailsPending = true
+	send(pending)
+
+	send(c.withDetails(ctx, trip))
+}
+
+// withDetails fills in a finished trip from its record. The backend takes a while
+// to file it, so it is asked a few times.
+func (c *Client) withDetails(ctx context.Context, res TripUpdate) TripUpdate {
+	code := res.Code
 
 	ctx, cancel := context.WithTimeout(ctx, finishedTripTimeout)
 	defer cancel()

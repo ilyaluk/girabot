@@ -4,10 +4,13 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tele "gopkg.in/telebot.v3"
 	"gorm.io/driver/sqlite"
@@ -16,9 +19,16 @@ import (
 	"github.com/ilyaluk/girabot/internal/gira"
 )
 
-type telegramStub struct{}
+// telegramStub answers every call and hands it to onCall, if set.
+type telegramStub struct {
+	onCall func(method, body string)
+}
 
-func (telegramStub) RoundTrip(r *http.Request) (*http.Response, error) {
+func (s telegramStub) RoundTrip(r *http.Request) (*http.Response, error) {
+	if s.onCall != nil {
+		sent, _ := io.ReadAll(r.Body)
+		s.onCall(path.Base(r.URL.Path), string(sent))
+	}
 	body := `{"ok":true,"result":{"message_id":200,"chat":{"id":1}}}`
 	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 }
@@ -161,5 +171,63 @@ func TestNewTripDropsOldRating(t *testing.T) {
 	}
 	if got.CurrentTripRateAwaiting || got.RateMessageID != "" || got.CurrentTripRating.Rating != 0 || got.State != UserStateLoggedIn {
 		t.Errorf("old rating survived: %+v", got)
+	}
+}
+
+func TestTripEndMessages(t *testing.T) {
+	end := time.Date(2026, 12, 31, 12, 10, 0, 0, time.UTC)
+	trip := gira.TripUpdate{Code: "10", Bike: "E1", Finished: true, StartDate: end.Add(-10 * time.Minute), EndDate: end}
+	pending, detailed := trip, trip
+	pending.DetailsPending = true
+	detailed.Distance = 2990
+
+	for _, tt := range []struct {
+		name    string
+		updates []gira.TripUpdate
+		want    string
+	}{
+		{"with details", []gira.TripUpdate{detailed}, "3.0 km"},
+		{"details never came", nil, "10:00"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			u := ratedUser()
+			u.RateMessageID, u.CurrentTripRateAwaiting, u.CurrentTripMessageID = "", false, "150"
+			s := testServer(t, u)
+
+			ch := make(chan gira.TripUpdate)
+			var calls []string
+			var last string
+			bot, err := tele.NewBot(tele.Settings{Offline: true, Client: &http.Client{Transport: telegramStub{func(method, body string) {
+				calls, last = append(calls, method), body
+				if len(calls) == 1 && (!strings.Contains(body, "Trip ended") || !strings.Contains(body, "shortly")) {
+					t.Errorf("first message: %s", body)
+				}
+				if len(calls) == 3 { // the rating was asked for, only now let the details in
+					go func() {
+						for _, u := range tt.updates {
+							ch <- u
+						}
+						close(ch)
+					}()
+				}
+			}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.bot = bot
+
+			if err := s.testTap(t, 150, "").finishTrip(pending, ch); err != nil {
+				t.Fatal(err)
+			}
+			if want := []string{"sendMessage", "deleteMessage", "sendMessage", "editMessageText"}; !slices.Equal(calls, want) {
+				t.Errorf("calls = %v", calls)
+			}
+			if !strings.Contains(last, tt.want) || strings.Contains(last, "shortly") {
+				t.Errorf("last edit: %s", last)
+			}
+			if got := s.testUser(t); got.FinishedTrips != 1 || !got.CurrentTripRateAwaiting || got.CurrentTripMessageID != "" {
+				t.Errorf("user: %+v", got)
+			}
+		})
 	}
 }

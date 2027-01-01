@@ -301,6 +301,10 @@ type TripUpdate struct {
 	Cost     float64
 	Distance float64
 
+	// DetailsPending is set on a finished trip whose record is still being
+	// looked up. Another finished update follows.
+	DetailsPending bool
+
 	// ErrorCode is non-zero when the trip could not be started.
 	ErrorCode int
 }

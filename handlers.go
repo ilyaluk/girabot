@@ -1054,26 +1054,69 @@ func (c *customContext) watchActiveTrip(bike string, resumeCode gira.TripCode) e
 			continue
 		}
 
-		if err := c.updateActiveTripMessage(trip); err != nil {
-			return err
-		}
-
 		if trip.Finished {
 			log.Printf("[uid:%d] active trip finished: %+v", c.user.ID, trip)
-			cancel()
+			return c.finishTrip(trip, ch)
+		}
 
-			return c.withRiderLock(func() error {
-				c.user.FinishedTrips++
-				if c.user.CurrentTripCode != trip.Code {
-					// the next trip has started already
-					return nil
-				}
-				return c.sendRateMsg()
-			})
+		if err := c.updateActiveTripMessage(trip); err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+// finishTrip tells the rider right away that the trip is over and asks for a
+// rating, then adds the trip's details once they come through the channel.
+func (c *customContext) finishTrip(trip gira.TripUpdate, ch <-chan gira.TripUpdate) error {
+	msg, err := c.Bot().Send(tele.ChatID(c.user.ID), endedTripText(trip))
+	if err != nil {
+		return err
+	}
+
+	if err := c.Bot().Delete(c.getActiveTripMsg()); err != nil {
+		// not worth losing the rating over
+		log.Printf("[uid:%d] could not delete the trip message: %v", c.user.ID, err)
+	}
+
+	err = errors.Join(c.forgetTripMessage(), c.withRiderLock(func() error {
+		c.user.FinishedTrips++
+		if c.user.CurrentTripCode != trip.Code {
+			// the next trip has started already
+			return nil
+		}
+		return c.sendRateMsg()
+	}))
+
+	// If the details never come, this still takes back the promise of them.
+	trip.DetailsPending = false
+	for trip = range ch {
+		log.Printf("[uid:%d] finished trip details: %+v", c.user.ID, trip)
+	}
+	if trip.Cost > 0 {
+		log.Printf("last trip was not free: %+v", trip)
+	}
+	_, editErr := c.Bot().Edit(msg, endedTripText(trip))
+	return errors.Join(err, editErr)
+}
+
+// endedTripText is the message about a finished trip, with the details known so far.
+func endedTripText(trip gira.TripUpdate) string {
+	text := fmt.Sprintf("Trip ended, thanks for using BetterGiraBot!\n🚲 Bike: %s\n", trip.Bike)
+	if !trip.StartDate.IsZero() {
+		text += fmt.Sprintf("🕑 Duration: %s\n", trip.PrettyDuration())
+	}
+	if trip.Distance > 0 {
+		text += fmt.Sprintf("📏 Distance: %.1f km\n", trip.Distance/1000)
+	}
+	if trip.Cost > 0 {
+		text += fmt.Sprintf("🤑 Cost: %.2f€, charged to your Gira wallet\n", trip.Cost)
+	}
+	if trip.DetailsPending {
+		text += "⏳ More details will appear here shortly.\n"
+	}
+	return text
 }
 
 // waitForTripStart reads TripUpdates from the channel until the trip the rider
@@ -1148,10 +1191,6 @@ func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
 		return c.reportTripWatchFailure(trip)
 	}
 
-	if trip.Finished {
-		return c.updateEndedTripMessage(trip)
-	}
-
 	_, err := c.Bot().Edit(
 		c.getActiveTripMsg(),
 		fmt.Sprintf(
@@ -1169,42 +1208,6 @@ func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
 		return nil
 	}
 	return err
-}
-
-func (c *customContext) updateEndedTripMessage(trip gira.TripUpdate) error {
-	var details string
-
-	if !trip.StartDate.IsZero() {
-		details += fmt.Sprintf("🕑 Duration: %s\n", trip.PrettyDuration())
-	}
-
-	if trip.Distance > 0 {
-		details += fmt.Sprintf("📏 Distance: %.1f km\n", trip.Distance/1000)
-	}
-
-	if trip.Cost > 0 {
-		log.Printf("last trip was not free: %+v", trip)
-		details += fmt.Sprintf("🤑 Cost: %.2f€, charged to your Gira wallet\n", trip.Cost)
-	}
-
-	if _, err := c.Bot().Send(
-		tele.ChatID(c.user.ID),
-		fmt.Sprintf(
-			"Trip ended, thanks for using BetterGiraBot!\n"+
-				"🚲 Bike: %s\n"+
-				"%s",
-			trip.Bike,
-			details,
-		),
-	); err != nil {
-		return err
-	}
-
-	if err := c.Bot().Delete(c.getActiveTripMsg()); err != nil {
-		// not worth losing the rating over
-		log.Printf("[uid:%d] could not delete the trip message: %v", c.user.ID, err)
-	}
-	return c.forgetTripMessage()
 }
 
 // forgetTripMessage drops the saved trip message, unless a newer unlock has

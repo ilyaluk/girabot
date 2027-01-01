@@ -124,7 +124,7 @@ func TestFinishedTripWaitsForRecord(t *testing.T) {
 				}
 				return 200, body
 			})
-			got := c.finishedTrip(context.Background(), "123", "E1", time.Now())
+			got := c.withDetails(context.Background(), TripUpdate{Code: "123", Bike: "E1", Finished: true, EndDate: time.Now()})
 			if n != tt.wantRequests || got.Distance != tt.wantDistance {
 				t.Errorf("requests = %d, distance = %v", n, got.Distance)
 			}
@@ -132,6 +132,35 @@ func TestFinishedTripWaitsForRecord(t *testing.T) {
 				t.Errorf("incomplete update: %+v", got)
 			}
 		})
+	}
+}
+
+func TestTripEndIsReportedBeforeDetails(t *testing.T) {
+	release := make(chan struct{})
+	c := testClient(func(r *http.Request) (int, string) {
+		if r.URL.Path != "/trip/trip-details/123" {
+			return 200, `{}` // no active trip
+		}
+		<-release
+		return 200, `{"tripId":123,"startDate":"2026-12-31T12:00:00","endDate":"2026-12-31T12:10:00","coveredDistanceInMeters":2990}`
+	})
+
+	ch := c.WatchTrip(context.Background(), "", "123")
+	select {
+	case first := <-ch:
+		if !first.Finished || !first.DetailsPending || first.Code != "123" {
+			t.Errorf("first update: %+v", first)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the end waited for the details")
+	}
+
+	close(release)
+	if got := <-ch; !got.Finished || got.DetailsPending || got.Distance != 2990 {
+		t.Errorf("second update: %+v", got)
+	}
+	if _, ok := <-ch; ok {
+		t.Error("channel still open")
 	}
 }
 
@@ -147,7 +176,7 @@ func TestFinishedTripKeepsPartialRecord(t *testing.T) {
 		}
 		return 404, `{}`
 	})
-	got := c.finishedTrip(context.Background(), "123", "E1", time.Time{})
+	got := c.withDetails(context.Background(), TripUpdate{Code: "123", Bike: "E1", Finished: true, EndDate: time.Now()})
 	if got.Cost != 1.25 || got.PrettyDuration() != "03:00" {
 		t.Errorf("lost the first record: %+v", got)
 	}
