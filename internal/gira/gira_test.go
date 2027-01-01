@@ -197,7 +197,7 @@ func TestTripUpdatePrettyDuration(t *testing.T) {
 
 func TestUnlockErrorCodes(t *testing.T) {
 	for code, want := range map[int]error{
-		1103: ErrBikeUnavailable, 1606: ErrAlreadyHasActiveTrip, 1951: ErrUnableToStartTrip, 16001: ErrServiceUnavailable,
+		1078: ErrHasNoActiveSubscriptions, 1103: ErrBikeUnavailable, 1606: ErrAlreadyHasActiveTrip, 1951: ErrUnableToStartTrip, 16001: ErrServiceUnavailable,
 	} {
 		body := fmt.Sprintf(`{"responseStatus":{"errorCode":%d,"message":"SomeException"}}`, code)
 		c := testClient(func(*http.Request) (int, string) { return 400, body })

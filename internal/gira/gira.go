@@ -520,6 +520,7 @@ var tripErrors = map[string]error{
 // marked as seen come from the bot's own logs, the rest from the Gira+ app.
 var unlockErrorCodes = map[int]error{
 	412:   ErrBikeUnavailable,
+	1078:  ErrHasNoActiveSubscriptions, // seen; UserHasNoActiveSubcriptionException
 	1100:  ErrNoBikeFound,
 	1103:  ErrBikeUnavailable, // seen; BikeIsBrokenException, for any bike flagged unavailable
 	1113:  ErrBikeUncharged,
