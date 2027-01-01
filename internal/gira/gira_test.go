@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -218,14 +221,37 @@ func TestUnlockErrorCodes(t *testing.T) {
 	}
 }
 
+type failingSession struct{}
+
+func (failingSession) Session(bool) (*vaimoo.Session, error) { return nil, vaimoo.ErrInternalServer }
+
 func TestUnlockUnclear(t *testing.T) {
-	for status, want := range map[int]bool{500: true, 400: false} {
-		c := testClient(func(*http.Request) (int, string) { return status, `{}` })
-		if got := UnlockUnclear(c.StartTrip(context.Background(), "132E07360C")); got != want {
-			t.Errorf("http %d: got %v", status, got)
+	for name, tt := range map[string]struct {
+		status int
+		err    error
+		want   bool
+	}{
+		"server error":    {status: 500, want: true},
+		"refused":         {status: 400},
+		"unlocked":        {status: 200},
+		"timeout":         {err: context.DeadlineExceeded, want: true},
+		"connection lost": {err: io.ErrUnexpectedEOF, want: true},
+		"no connection":   {err: &net.OpError{Op: "dial", Err: errors.New("refused")}},
+	} {
+		c := New(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if tt.err != nil {
+				return nil, tt.err
+			}
+			return &http.Response{StatusCode: tt.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+		})}, staticSession{})
+		if err := c.StartTrip(context.Background(), "132E07360C"); errors.Is(err, ErrUnlockUnclear) != tt.want {
+			t.Errorf("%s: got %v", name, err)
 		}
 	}
-	if !UnlockUnclear(fmt.Errorf("post: %w", context.DeadlineExceeded)) || UnlockUnclear(nil) {
-		t.Error("wrong answer for a timeout or a success")
+
+	// Nothing was unlocked if the session could not be refreshed.
+	c := New(&http.Client{}, failingSession{})
+	if err := c.StartTrip(context.Background(), "132E07360C"); err == nil || errors.Is(err, ErrUnlockUnclear) {
+		t.Errorf("failed refresh: got %v", err)
 	}
 }

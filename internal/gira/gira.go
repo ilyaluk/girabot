@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -366,7 +367,7 @@ func (c *Client) StartTrip(ctx context.Context, commID string) error {
 		return ErrNoBikeFound
 	}
 	return convertUnlockError(c.withRawSession(func(s *vaimoo.Session) error {
-		return c.api.QuickStart(ctx, s, commID)
+		return markUnclear(c.api.QuickStart(ctx, s, commID))
 	}))
 }
 
@@ -524,10 +525,22 @@ var tripErrors = map[string]error{
 	"trip_not_found":              ErrTripNotFound,
 }
 
-// UnlockUnclear reports whether a failed unlock may have gone through anyway,
-// because the backend did not give a proper answer.
-func UnlockUnclear(err error) bool {
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, vaimoo.ErrInternalServer)
+// ErrUnlockUnclear means that an unlock was sent, but the backend gave no proper
+// answer, so the bike may be unlocked all the same.
+var ErrUnlockUnclear = errors.New("gira: no clear answer to the unlock")
+
+// markUnclear adds ErrUnlockUnclear to an error of the unlock request itself,
+// unless the backend refused it or never got it.
+func markUnclear(err error) error {
+	var apiErr *vaimoo.Error
+	var opErr *net.OpError
+	switch {
+	case err == nil, errors.As(err, &apiErr), errors.Is(err, vaimoo.ErrUnauthorized):
+		return err
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrUnlockUnclear, err)
 }
 
 // unlockErrorCodes are the numeric codes the backend refuses an unlock with. The ones

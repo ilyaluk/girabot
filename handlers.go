@@ -1027,7 +1027,7 @@ func (c *customContext) handleUnlockBike() error {
 
 	unlockText := "Unlocked bike, waiting for trip to start.\n" +
 		"It might take some time to physically unlock the bike."
-	if err := c.gira.StartTrip(c, bike.CommID); gira.UnlockUnclear(err) {
+	if err := c.gira.StartTrip(c, bike.CommID); errors.Is(err, gira.ErrUnlockUnclear) {
 		// The watch finds out whether there is a trip.
 		log.Printf("[uid:%d] unclear unlock: %v", c.user.ID, err)
 		unlockText = "Gira did not answer properly, checking if the bike unlocked.\n" +
@@ -1041,9 +1041,13 @@ func (c *customContext) handleUnlockBike() error {
 	var watchCtx context.Context
 	var stopWatch context.CancelFunc
 	err = c.withRiderLock(func() error {
+		c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
+		// An older watch goes on if this fails.
+		if err := c.save(); err != nil {
+			return err
+		}
 		// Stops an older watch, which must not take this message for its own.
 		watchCtx, stopWatch = c.newTripWatch()
-		c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
 		return nil
 	})
 	if err != nil {
@@ -1322,8 +1326,10 @@ func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
 	return c.withRiderLock(func() error {
 		if c.user.CurrentTripMessageID == id {
 			c.user.CurrentTripMessageID = strconv.Itoa(m.ID)
+			return nil
 		}
-		return nil
+		// a newer unlock has a message of its own
+		return c.Bot().Delete(m)
 	})
 }
 

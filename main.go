@@ -185,6 +185,10 @@ func main() {
 		log.Fatal(err)
 	}
 
+	if err := fillGiraUserIDs(db); err != nil {
+		log.Fatal(err)
+	}
+
 	// The pre-migration column held OAuth tokens for a backend that no longer
 	// exists, so drop it rather than keep stale credentials around.
 	if db.Migrator().HasColumn(&Token{}, "token") {
@@ -748,6 +752,28 @@ func (t *sessionSource) login(session *vaimoo.Session) (switched bool, err error
 	}
 	t.cached = session
 	return old.Session != nil && old.Session.UserID != session.UserID, nil
+}
+
+// fillGiraUserIDs takes the Gira accounts of riders who logged in before they were
+// saved from their sessions, which are gone once the backend refuses them.
+func fillGiraUserIDs(db *gorm.DB) error {
+	var users []User
+	if err := db.Where("gira_user_id IS NULL OR gira_user_id = 0").Find(&users).Error; err != nil {
+		return err
+	}
+	for _, u := range users {
+		var tok Token
+		if err := db.Limit(1).Find(&tok, u.ID).Error; err != nil {
+			return err
+		}
+		if tok.Session == nil || tok.Session.UserID == 0 {
+			continue
+		}
+		if err := db.Model(&User{}).Where("id = ?", u.ID).Update("gira_user_id", tok.Session.UserID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // logOutRefused logs the rider out if the backend refused their current session,

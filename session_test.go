@@ -334,3 +334,21 @@ func TestRenameFavoriteChecksTarget(t *testing.T) {
 		t.Errorf("favorites = %v", got)
 	}
 }
+
+func TestFillGiraUserIDs(t *testing.T) {
+	s := testServer(t, ratedUser())
+	s.db.Exec("UPDATE users SET gira_user_id = NULL") // as the migration leaves it
+	s.db.Create(&User{ID: 2})
+	s.db.Create(&User{ID: 3, GiraUserID: 30})
+	s.db.Create(&Token{ID: 1, Session: testSession("a", 10)})
+	s.db.Create(&Token{ID: 3, Session: testSession("c", 31)})
+	if err := fillGiraUserIDs(s.db); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int64]int64{1: 10, 2: 0, 3: 30} {
+		var u User
+		if err := s.db.First(&u, id).Error; err != nil || u.GiraUserID != want {
+			t.Errorf("rider %d: account %d, want %d (%v)", id, u.GiraUserID, want, err)
+		}
+	}
+}

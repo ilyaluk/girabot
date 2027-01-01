@@ -99,6 +99,9 @@ func redactToken(msg, token string) string {
 	return strings.ReplaceAll(msg, token, "<token>")
 }
 
+// webhookFailed is replaced in tests.
+var webhookFailed = func() { log.Fatal("could not set the webhook") }
+
 // stoppablePoller works around telebot's webhook closing the stop channel that
 // Bot.Start closes as well, which panics on every shutdown.
 type stoppablePoller struct {
@@ -115,6 +118,6 @@ func (p stoppablePoller) Poll(b *tele.Bot, dest chan tele.Update, stop chan stru
 	case <-failed:
 		// Closed when the webhook could not be set. The bot would run without
 		// ever getting an update, so let systemd start it again.
-		log.Fatal("could not set the webhook")
+		webhookFailed()
 	}
 }

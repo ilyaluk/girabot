@@ -98,6 +98,11 @@ func TestRedactToken(t *testing.T) {
 }
 
 func TestWebhookStop(t *testing.T) {
+	// exits the process otherwise
+	oldFailed := webhookFailed
+	webhookFailed = func() {}
+	defer func() { webhookFailed = oldFailed }()
+
 	for name, response := range map[string]string{
 		"webhook set":    `{"ok":true,"result":true}`,
 		"webhook failed": `{"ok":false,"error_code":400,"description":"Bad Request: bad webhook"}`,
