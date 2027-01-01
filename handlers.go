@@ -22,7 +22,6 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	tele "gopkg.in/telebot.v3"
 	"gopkg.in/telebot.v3/middleware"
-	"gorm.io/gorm/clause"
 
 	"github.com/ilyaluk/girabot/internal/gira"
 	"github.com/ilyaluk/girabot/internal/vaimoo"
@@ -340,14 +339,27 @@ func (c *customContext) finishLogin(session *vaimoo.Session, progress tele.Edita
 	// the ID is dropped below, so this is the last chance to delete the message
 	c.tryDeleteEmail()
 
-	dbToken := Token{
-		ID:      c.user.ID,
-		Session: session,
-	}
-	if err := c.s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&dbToken).Error; err != nil {
+	switched, err := c.getSessionSource().login(session)
+	if err != nil {
 		return err
 	}
-	c.getSessionSource().set(session)
+	if switched {
+		c.cancelTripWatch()
+	}
+
+	// The login counts from here on, even if a message below fails.
+	err = c.withRiderLock(func() error {
+		c.user.Email = ""
+		c.user.EmailMessageID = 0
+		c.user.State = UserStateLoggedIn
+		if switched {
+			c.dropTrip("You switched to another Gira account.")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
 
 	if err := c.handleStatus(); err != nil {
 		return err
@@ -357,14 +369,38 @@ func (c *customContext) finishLogin(session *vaimoo.Session, progress tele.Edita
 		return err
 	}
 
-	c.user.Email = ""
-	c.user.EmailMessageID = 0
-	c.user.State = UserStateLoggedIn
-
 	if relogin {
 		return nil
 	}
 	return c.handleHelp()
+}
+
+// cancelTripWatch stops the rider's trip watch, if there is one.
+func (c *customContext) cancelTripWatch() {
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if cancel, ok := c.s.activeTripsCancels[c.user.ID]; ok {
+		cancel()
+	}
+}
+
+// dropTrip forgets a trip that belongs to another Gira account, and its rating.
+// Runs under withRiderLock.
+func (c *customContext) dropTrip(reason string) {
+	if c.user.CurrentTripMessageID != "" {
+		if _, err := c.Bot().Edit(c.getActiveTripMsg(), reason+" I no longer follow this trip.", &tele.ReplyMarkup{}); err != nil {
+			log.Printf("[uid:%d] could not close the trip message: %v", c.user.ID, err)
+		}
+	}
+	if c.user.RateMessageID != "" {
+		if _, err := c.Bot().Edit(c.getRateMsg(), reason+" The trip was not rated.", &tele.ReplyMarkup{}); err != nil {
+			log.Printf("[uid:%d] could not close the rating message: %v", c.user.ID, err)
+		}
+	}
+	c.resetRating()
+	c.user.CurrentTripCode = ""
+	c.user.CurrentTripBike = ""
+	c.user.CurrentTripMessageID = ""
 }
 
 func (c *customContext) handleText() error {
@@ -438,9 +474,17 @@ func (c *customContext) handleText() error {
 		if utf8.RuneCountInString(name) > 2 {
 			return c.Send("Name too long, try again")
 		}
-		c.user.Favorites[c.user.EditingStationFav] = name
-		c.user.EditingStationFav = ""
-		c.user.State = UserStateLoggedIn
+		err := c.withRiderLock(func() error {
+			if _, ok := c.user.Favorites[c.user.EditingStationFav]; ok {
+				c.user.Favorites[c.user.EditingStationFav] = name
+			}
+			c.user.EditingStationFav = ""
+			c.user.State = UserStateLoggedIn
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 		return c.Send("Favorite renamed")
 	case UserStateWaitingForRateComment:
 		return c.withRiderLock(func() error {
@@ -966,8 +1010,13 @@ func (c *customContext) handleUnlockBike() error {
 
 	// The watch reads this, so it is saved before the watch starts. The saved trip
 	// stays as it is until the new one shows up, as it may still await a rating.
-	c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
-	if err := c.save(); err != nil {
+	err = c.withRiderLock(func() error {
+		// An older watch must not take this message for its own.
+		c.cancelTripWatch()
+		c.user.CurrentTripMessageID = strconv.Itoa(c.Message().ID)
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 
@@ -1140,7 +1189,11 @@ func (c *customContext) waitForTripStart(ctx context.Context, ch <-chan gira.Tri
 
 		log.Printf("[uid:%d] active trip started: %+v", c.user.ID, trip)
 
+		var superseded bool // by a newer watch, while waiting for the lock
 		err := c.withRiderLock(func() error {
+			if superseded = ctx.Err() != nil; superseded {
+				return nil
+			}
 			if c.user.RateMessageID != "" {
 				// Only one trip is remembered, so the last one can't be rated any more.
 				if _, err := c.Bot().Edit(c.getRateMsg(), "The previous trip was not rated.", &tele.ReplyMarkup{}); err != nil {
@@ -1154,6 +1207,10 @@ func (c *customContext) waitForTripStart(ctx context.Context, ch <-chan gira.Tri
 		})
 		if err != nil {
 			return err
+		}
+
+		if superseded {
+			return nil
 		}
 
 		// found trip, update initial message
@@ -1230,6 +1287,10 @@ func ratingHandler(f func(cc *customContext) error) func(tele.Context) error {
 			return c.Send("No callback")
 		}
 		return c.withRiderLock(func() error {
+			if c.user.State < UserStateLoggedIn {
+				// a login started after this tap was let through
+				return c.Respond(&tele.CallbackResponse{Text: "Please finish logging in first."})
+			}
 			if c.user.CurrentTripCode == "" || strconv.Itoa(c.Message().ID) != c.user.RateMessageID {
 				if err := c.Edit(&tele.ReplyMarkup{}); err != nil {
 					log.Printf("[uid:%d] could not close an old rating message: %v", c.user.ID, err)
@@ -1449,18 +1510,21 @@ func (c *customContext) handleAddFavorite() error {
 		return c.Send("No callback")
 	}
 
-	if len(c.user.Favorites) >= stationMaxFaves {
-		return c.Send("Too many favorites, remove some first")
-	}
-
 	serial := gira.StationSerial(cb.Data)
-	c.user.Favorites[serial] = "⭐️"
+	return c.withRiderLock(func() error {
+		if _, ok := c.user.Favorites[serial]; !ok {
+			if len(c.user.Favorites) >= stationMaxFaves {
+				return c.Send("Too many favorites, remove some first")
+			}
+			c.user.Favorites[serial] = "⭐️"
+		}
 
-	if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
-		return err
-	}
+		if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
+			return err
+		}
 
-	return c.Respond(&tele.CallbackResponse{Text: "Added to favorites"})
+		return c.Respond(&tele.CallbackResponse{Text: "Added to favorites"})
+	})
 }
 
 func (c *customContext) handleRemoveFavorite() error {
@@ -1470,13 +1534,15 @@ func (c *customContext) handleRemoveFavorite() error {
 	}
 
 	serial := gira.StationSerial(cb.Data)
-	delete(c.user.Favorites, serial)
+	return c.withRiderLock(func() error {
+		delete(c.user.Favorites, serial)
 
-	if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
-		return err
-	}
+		if err := c.updateStationMsgFavoriteButtons(serial); err != nil {
+			return err
+		}
 
-	return c.Respond(&tele.CallbackResponse{Text: "Removed favorite"})
+		return c.Respond(&tele.CallbackResponse{Text: "Removed favorite"})
+	})
 }
 
 func (c *customContext) updateStationMsgFavoriteButtons(serial gira.StationSerial) error {

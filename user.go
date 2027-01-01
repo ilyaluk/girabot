@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"maps"
 	"reflect"
 	"sync"
@@ -53,7 +54,7 @@ func (s *server) riderLock(uid int64) *sync.Mutex {
 // withRiderLock runs f with a freshly read user and saves it afterwards. Changes
 // to the trip and its rating go through here, one at a time per rider. It must
 // not be nested.
-func (c *customContext) withRiderLock(f func() error) error {
+func (c *customContext) withRiderLock(f func() error) (err error) {
 	mu := c.s.riderLock(c.user.ID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -68,9 +69,13 @@ func (c *customContext) withRiderLock(f func() error) error {
 	*c.user = fresh
 	c.saved = c.user.snapshot()
 
-	err := f()
-	if saveErr := c.save(); err == nil {
-		err = saveErr
-	}
-	return err
+	// Deferred so that it runs under the lock even if f panics.
+	defer func() {
+		if saveErr := c.save(); saveErr != nil {
+			// Leave nothing for a later save, which could undo someone else's.
+			*c.user = c.saved.snapshot()
+			err = errors.Join(err, saveErr)
+		}
+	}()
+	return f()
 }
