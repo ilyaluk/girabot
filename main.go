@@ -289,6 +289,17 @@ func (s *server) checkUpdateIDMiddleware(next tele.HandlerFunc) tele.HandlerFunc
 	}
 }
 
+// privateOnly is a middleware that ignores groups and channels: answers can hold
+// account details, and saved messages are looked up in the private chat.
+func privateOnly(next tele.HandlerFunc) tele.HandlerFunc {
+	return func(c tele.Context) error {
+		if c.Sender() == nil || c.Chat() == nil || c.Chat().Type != tele.ChatPrivate {
+			return nil
+		}
+		return next(c)
+	}
+}
+
 // addCustomContext is a middleware that wraps telebot context to custom context,
 // which includes gira client and user model.
 // It also saves updated user model to database.

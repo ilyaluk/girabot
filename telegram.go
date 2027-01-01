@@ -3,9 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	tele "gopkg.in/telebot.v3"
 )
@@ -13,6 +15,10 @@ import (
 // telegramSettings returns bot settings for talking to Telegram directly with a
 // token or, when apiURL is set, through a proxy that adds the token itself.
 func telegramSettings(apiURL, token, username string) (tele.Settings, error) {
+	// telebot gives its requests no deadline, and some are made while holding a
+	// rider's lock.
+	const timeout = 30 * time.Second
+
 	transport := &http.Transport{
 		MaxIdleConnsPerHost: 100,
 	}
@@ -20,7 +26,7 @@ func telegramSettings(apiURL, token, username string) (tele.Settings, error) {
 	if apiURL == "" {
 		return tele.Settings{
 			Token:  token,
-			Client: &http.Client{Transport: transport},
+			Client: &http.Client{Transport: transport, Timeout: timeout},
 		}, nil
 	}
 
@@ -35,7 +41,7 @@ func telegramSettings(apiURL, token, username string) (tele.Settings, error) {
 	apiURL = strings.TrimRight(apiURL, "/")
 	return tele.Settings{
 		URL:    apiURL,
-		Client: &http.Client{Transport: &tokenlessTransport{base: transport, apiURL: apiURL}},
+		Client: &http.Client{Transport: &tokenlessTransport{base: transport, apiURL: apiURL}, Timeout: timeout},
 	}, nil
 }
 
@@ -102,6 +108,13 @@ type stoppablePoller struct {
 func (p stoppablePoller) Poll(b *tele.Bot, dest chan tele.Update, stop chan struct{}) {
 	// The webhook gets a channel of its own to close. It is never told to stop:
 	// without a listener it has nothing to clean up, and the process is exiting.
-	go p.Poller.Poll(b, dest, make(chan struct{}))
-	<-stop
+	failed := make(chan struct{})
+	go p.Poller.Poll(b, dest, failed)
+	select {
+	case <-stop:
+	case <-failed:
+		// Closed when the webhook could not be set. The bot would run without
+		// ever getting an update, so let systemd start it again.
+		log.Fatal("could not set the webhook")
+	}
 }

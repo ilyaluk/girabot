@@ -137,6 +137,12 @@ func TestCorrectedBikeCount(t *testing.T) {
 	if got := corrected(station).Bikes; got != 4 {
 		t.Errorf("Bikes = %d, want the fresh 4", got)
 	}
+
+	// Nor does it come back together with the old counter.
+	station.Bikes = 3
+	if got := corrected(station).Bikes; got != 3 {
+		t.Errorf("Bikes = %d, want the fresh 3", got)
+	}
 }
 
 func TestDockOrder(t *testing.T) {
@@ -209,5 +215,17 @@ func TestUnlockErrorCodes(t *testing.T) {
 		if err := c.RateTrip(context.Background(), "1", "E1", TripRating{Rating: 5}); err == nil || errors.Is(err, want) {
 			t.Errorf("rating with %d: got %v", code, err)
 		}
+	}
+}
+
+func TestUnlockUnclear(t *testing.T) {
+	for status, want := range map[int]bool{500: true, 400: false} {
+		c := testClient(func(*http.Request) (int, string) { return status, `{}` })
+		if got := UnlockUnclear(c.StartTrip(context.Background(), "132E07360C")); got != want {
+			t.Errorf("http %d: got %v", status, got)
+		}
+	}
+	if !UnlockUnclear(fmt.Errorf("post: %w", context.DeadlineExceeded)) || UnlockUnclear(nil) {
+		t.Error("wrong answer for a timeout or a success")
 	}
 }

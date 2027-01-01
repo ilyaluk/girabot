@@ -63,18 +63,15 @@ func TestRoundTripRetriesServerErrors(t *testing.T) {
 	}
 }
 
-func TestRoundTripReplaysRequestBody(t *testing.T) {
+// A failed POST may have been carried out, so it must not be sent twice.
+func TestRoundTripSendsPostOnce(t *testing.T) {
 	var calls atomic.Int32
-	seen := make(chan string, 4)
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got, _ := io.ReadAll(r.Body)
-		seen <- string(got)
-		if calls.Add(1) < 2 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
+		calls.Add(1)
+		if got, _ := io.ReadAll(r.Body); string(got) != `{"a":1}` {
+			t.Errorf("server saw body %q", got)
 		}
-		io.WriteString(w, "ok")
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
@@ -84,11 +81,7 @@ func TestRoundTripReplaysRequestBody(t *testing.T) {
 		t.Fatalf("request: %v", err)
 	}
 	resp.Body.Close()
-	close(seen)
-
-	for got := range seen {
-		if got != `{"a":1}` {
-			t.Errorf("server saw body %q", got)
-		}
+	if resp.StatusCode != http.StatusInternalServerError || calls.Load() != 1 {
+		t.Errorf("status %d after %d calls", resp.StatusCode, calls.Load())
 	}
 }

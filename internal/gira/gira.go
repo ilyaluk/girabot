@@ -179,6 +179,8 @@ var (
 	stationCacheMu sync.Mutex
 	stationCache   = map[StationSerial]Station{}
 	observedBikes  = map[StationSerial]observedCount{}
+	// stationCacheFull is set once the cache holds the whole station list.
+	stationCacheFull bool
 )
 
 // observedCount remembers how many bikes a station really offered when its own
@@ -197,8 +199,13 @@ type observedCount struct {
 // stationCache holds stations exactly as published, so the correction is applied
 // on the way out rather than on the way in. The caller must hold stationCacheMu.
 func corrected(s Station) Station {
-	if observed, ok := observedBikes[s.Serial]; ok && observed.serverBikes == s.Bikes {
-		s.Bikes = observed.bikes
+	if observed, ok := observedBikes[s.Serial]; ok {
+		if observed.serverBikes == s.Bikes {
+			s.Bikes = observed.bikes
+		} else {
+			// Out of date for good, even if the counter comes back to this value.
+			delete(observedBikes, s.Serial)
+		}
 	}
 	return s
 }
@@ -224,6 +231,7 @@ func (c *Client) GetStations(ctx context.Context) ([]Station, error) {
 	stationCacheMu.Lock()
 	defer stationCacheMu.Unlock()
 	stationCache = make(map[StationSerial]Station, len(res))
+	stationCacheFull = true
 	for i, s := range res {
 		stationCache[s.Serial] = s
 		res[i] = corrected(s)
@@ -265,7 +273,7 @@ func (c *Client) GetStation(ctx context.Context, serial StationSerial) (Station,
 func (c *Client) GetStationCached(ctx context.Context, serial StationSerial) (Station, error) {
 	stationCacheMu.Lock()
 	station, ok := stationCache[serial]
-	empty := len(stationCache) == 0
+	full := stationCacheFull
 	if ok {
 		station = corrected(station)
 	}
@@ -274,7 +282,7 @@ func (c *Client) GetStationCached(ctx context.Context, serial StationSerial) (St
 	if ok {
 		return station, nil
 	}
-	if !empty {
+	if full {
 		return Station{}, fmt.Errorf("gira: station %s not found in cache", serial)
 	}
 
@@ -514,6 +522,12 @@ var tripErrors = map[string]error{
 	"no_bike_found":               ErrNoBikeFound,
 	"unable_to_start_trip":        ErrUnableToStartTrip,
 	"trip_not_found":              ErrTripNotFound,
+}
+
+// UnlockUnclear reports whether a failed unlock may have gone through anyway,
+// because the backend did not give a proper answer.
+func UnlockUnclear(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, vaimoo.ErrInternalServer)
 }
 
 // unlockErrorCodes are the numeric codes the backend refuses an unlock with. The ones

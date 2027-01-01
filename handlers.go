@@ -30,6 +30,7 @@ import (
 func setupHandlers(s *server) {
 	s.bot.Use(middleware.Recover())
 	s.bot.Use(s.checkUpdateIDMiddleware)
+	s.bot.Use(privateOnly)
 	s.bot.Use(s.addCustomContext)
 
 	s.bot.Handle("/start", wrapHandler((*customContext).handleStart))
@@ -404,6 +405,12 @@ func (c *customContext) dropTrip(reason string) {
 }
 
 func (c *customContext) handleText() error {
+	// A station picked on the map arrives as a text sent via this bot. It is never
+	// the comment or name the bot may be waiting for.
+	if via := c.Message().Via; via != nil && via.ID == c.Bot().Me.ID && c.user.State >= UserStateLoggedIn {
+		return c.handleLoggedInText()
+	}
+
 	switch c.user.State {
 	case UserStateNone:
 		return c.handleStart()
@@ -487,8 +494,9 @@ func (c *customContext) handleText() error {
 		}
 		return c.Send("Favorite renamed")
 	case UserStateWaitingForRateComment:
+		promptID := c.user.RateMessageID
 		return c.withRiderLock(func() error {
-			if c.user.State != UserStateWaitingForRateComment {
+			if c.user.State != UserStateWaitingForRateComment || c.user.RateMessageID != promptID {
 				return c.Send("This rating is closed, the comment was not saved.")
 			}
 			c.user.CurrentTripRating.Comment = c.Text()
@@ -591,7 +599,7 @@ func (c *customContext) handleStatus() error {
 		for _, s := range info.ActiveSubscriptions {
 			subscr += fmt.Sprintf(
 				"• %s (until %s)\n",
-				s.Name,
+				escapeMarkdown(s.Name),
 				s.ExpirationDate.Format("2006-01-02"),
 			)
 		}
@@ -668,6 +676,9 @@ func (c *customContext) sendStationLoader() (error, func()) {
 }
 
 func (c *customContext) sendTyping() (error, func()) {
+	if err := c.Notify(tele.Typing); err != nil {
+		return err, nil
+	}
 	done := make(chan struct{})
 	go func() {
 		for {
@@ -682,12 +693,14 @@ func (c *customContext) sendTyping() (error, func()) {
 			}
 		}
 	}()
-	if err := c.Notify(tele.Typing); err != nil {
-		return err, nil
-	}
 	return nil, func() {
 		close(done)
 	}
+}
+
+// escapeMarkdown escapes what Telegram's legacy Markdown gives a meaning to.
+func escapeMarkdown(s string) string {
+	return strings.NewReplacer("_", "\\_", "*", "\\*", "`", "\\`", "[", "\\[").Replace(s)
 }
 
 // sendStationList sends a list of stations to the user.
@@ -725,7 +738,7 @@ func (c *customContext) sendStationList(stations []gira.Station, loc *tele.Locat
 
 		sb.WriteString(fmt.Sprintf(
 			"• %s*%s*%s: %s\n",
-			strings.ReplaceAll(fav, "[", "\\["), // escape markdown link
+			escapeMarkdown(fav),
 			s.Number(),
 			dist,
 			s.Location(),
@@ -1004,7 +1017,18 @@ func (c *customContext) handleUnlockBike() error {
 		return err
 	}
 
-	if err := c.gira.StartTrip(c, bike.CommID); err != nil {
+	// What to offer again after the trip interval limit: another bike may have been
+	// looked at since.
+	c.user.LastSelectedBikeCb = cb.Data
+
+	unlockText := "Unlocked bike, waiting for trip to start.\n" +
+		"It might take some time to physically unlock the bike."
+	if err := c.gira.StartTrip(c, bike.CommID); gira.UnlockUnclear(err) {
+		// The watch finds out whether there is a trip.
+		log.Printf("[uid:%d] unclear unlock: %v", c.user.ID, err)
+		unlockText = "Gira did not answer properly, checking if the bike unlocked.\n" +
+			"Please don't try again yet, this can take up to 2 minutes."
+	} else if err != nil {
 		return err
 	}
 
@@ -1031,9 +1055,7 @@ func (c *customContext) handleUnlockBike() error {
 	}()
 
 	return c.Edit(
-		bikeDesc+
-			"Unlocked bike, waiting for trip to start.\n"+
-			"It might take some time to physically unlock the bike.",
+		bikeDesc+unlockText,
 		&tele.ReplyMarkup{},
 	)
 }
@@ -1119,9 +1141,9 @@ func (c *customContext) watchActiveTrip(bike string, resumeCode gira.TripCode) e
 // finishTrip tells the rider right away that the trip is over and asks for a
 // rating, then adds the trip's details once they come through the channel.
 func (c *customContext) finishTrip(trip gira.TripUpdate, ch <-chan gira.TripUpdate) error {
-	msg, err := c.Bot().Send(tele.ChatID(c.user.ID), endedTripText(trip))
-	if err != nil {
-		return err
+	msg, sendErr := c.Bot().Send(tele.ChatID(c.user.ID), endedTripText(trip))
+	if sendErr != nil {
+		log.Printf("[uid:%d] could not report the trip end, will try again with the details: %v", c.user.ID, sendErr)
 	}
 
 	if err := c.Bot().Delete(c.getActiveTripMsg()); err != nil {
@@ -1129,10 +1151,14 @@ func (c *customContext) finishTrip(trip gira.TripUpdate, ch <-chan gira.TripUpda
 		log.Printf("[uid:%d] could not delete the trip message: %v", c.user.ID, err)
 	}
 
-	err = errors.Join(c.forgetTripMessage(), c.withRiderLock(func() error {
+	err := errors.Join(c.forgetTripMessage(), c.withRiderLock(func() error {
 		c.user.FinishedTrips++
 		if c.user.CurrentTripCode != trip.Code {
 			// the next trip has started already
+			return nil
+		}
+		if c.user.CurrentTripRateAwaiting && c.user.RateMessageID != "" {
+			// the rider was faster and used /rate
 			return nil
 		}
 		return c.sendRateMsg()
@@ -1146,8 +1172,12 @@ func (c *customContext) finishTrip(trip gira.TripUpdate, ch <-chan gira.TripUpda
 	if trip.Cost > 0 {
 		log.Printf("last trip was not free: %+v", trip)
 	}
-	_, editErr := c.Bot().Edit(msg, endedTripText(trip))
-	return errors.Join(err, editErr)
+	if sendErr != nil {
+		_, sendErr = c.Bot().Send(tele.ChatID(c.user.ID), endedTripText(trip))
+	} else {
+		_, sendErr = c.Bot().Edit(msg, endedTripText(trip))
+	}
+	return errors.Join(err, sendErr)
 }
 
 // endedTripText is the message about a finished trip, with the details known so far.
@@ -1248,23 +1278,40 @@ func (c *customContext) updateActiveTripMessage(trip gira.TripUpdate) error {
 		return c.reportTripWatchFailure(trip)
 	}
 
-	_, err := c.Bot().Edit(
-		c.getActiveTripMsg(),
-		fmt.Sprintf(
-			"*Active trip*:\n"+
-				"🚲 Bike %s\n"+
-				"🕑 Duration ≥%s\n"+
-				"\n🛟 To get Gira support, call +351 211 163 125.",
-			trip.Bike,
-			trip.PrettyDuration(),
-		),
-		tele.ModeMarkdown,
+	text := fmt.Sprintf(
+		"*Active trip*:\n"+
+			"🚲 Bike %s\n"+
+			"🕑 Duration ≥%s\n"+
+			"\n🛟 To get Gira support, call +351 211 163 125.",
+		trip.Bike,
+		trip.PrettyDuration(),
 	)
-	if errors.Is(err, tele.ErrSameMessageContent) {
-		// if we got two updates at the same time, we might get this error from TG
+
+	// The watch goes on whatever happens to the message: the rider has to hear
+	// about the end of the trip.
+	id := c.user.CurrentTripMessageID
+	if id != "" {
+		_, err := c.Bot().Edit(c.getActiveTripMsg(), text, tele.ModeMarkdown)
+		if err == nil || errors.Is(err, tele.ErrSameMessageContent) || errors.Is(err, tele.ErrMessageNotModified) {
+			return nil
+		}
+		log.Printf("[uid:%d] could not update the trip message: %v", c.user.ID, err)
+		if !strings.Contains(err.Error(), "message to edit not found") {
+			return nil
+		}
+	}
+
+	m, err := c.Bot().Send(tele.ChatID(c.user.ID), text, tele.ModeMarkdown)
+	if err != nil {
+		log.Printf("[uid:%d] could not send a new trip message: %v", c.user.ID, err)
 		return nil
 	}
-	return err
+	return c.withRiderLock(func() error {
+		if c.user.CurrentTripMessageID == id {
+			c.user.CurrentTripMessageID = strconv.Itoa(m.ID)
+		}
+		return nil
+	})
 }
 
 // forgetTripMessage drops the saved trip message, unless a newer unlock has
@@ -1309,7 +1356,10 @@ func (c *customContext) editRating(what any, opts ...any) error {
 	if err != nil && !errors.Is(err, tele.ErrSameMessageContent) && !errors.Is(err, tele.ErrMessageNotModified) {
 		return err
 	}
-	return c.Respond()
+	if err := c.Respond(); err != nil {
+		log.Printf("[uid:%d] could not answer a rating tap: %v", c.user.ID, err)
+	}
+	return nil
 }
 
 func (c *customContext) handleSendRateMsg() error {
@@ -1336,19 +1386,31 @@ func (c *customContext) sendRateMsg() error {
 	// not using c.Send/Edit/etc as it might be called upon start while reloading active trips
 	log.Printf("[uid:%d] sending rate message", c.user.ID)
 
-	c.resetRating()
+	if !c.user.CurrentTripRateAwaiting {
+		c.resetRating()
+	}
+	// Otherwise this is /rate again: the draft moves to the new message.
+	oldID, oldMsg := c.user.RateMessageID, c.getRateMsg()
 	c.user.CurrentTripRateAwaiting = true
 
 	m, err := c.Bot().Send(
 		tele.ChatID(c.user.ID),
 		messageRateTrip,
-		getRateButtons(gira.TripRating{}),
+		getRateButtons(c.user.CurrentTripRating),
 	)
 	if err != nil {
 		return err
 	}
 
 	c.user.RateMessageID = strconv.Itoa(m.ID)
+	if c.user.State == UserStateWaitingForRateComment {
+		c.user.State = UserStateLoggedIn
+	}
+	if oldID != "" {
+		if err := c.Bot().Delete(oldMsg); err != nil {
+			log.Printf("[uid:%d] could not delete the old rating message: %v", c.user.ID, err)
+		}
+	}
 	return nil
 }
 
@@ -1429,16 +1491,16 @@ func getRateButtons(rating gira.TripRating) *tele.ReplyMarkup {
 }
 
 func (c *customContext) handleRateAddText() error {
-	c.user.State = UserStateWaitingForRateComment
 	rm := &tele.ReplyMarkup{}
 	rm.Inline(tele.Row{{
 		Unique: btnKeyTypeRateCommentCancel,
 		Text:   "❌ Cancel",
 	}})
-	return c.editRating(
-		"Please send your comment regarding the trip",
-		rm,
-	)
+	if err := c.editRating("Please send your comment regarding the trip", rm); err != nil {
+		return err
+	}
+	c.user.State = UserStateWaitingForRateComment
+	return nil
 }
 
 func (c *customContext) handleCancelAddComment() error {
@@ -1475,8 +1537,12 @@ func (c *customContext) handleRateSubmit() error {
 		}
 		comment = "\nProblems: " + strings.Join(labels, ", ")
 	}
-	if c.user.CurrentTripRating.Comment != "" {
-		comment += fmt.Sprintf("\nComment: %s", c.user.CurrentTripRating.Comment)
+	if text := []rune(c.user.CurrentTripRating.Comment); len(text) > 0 {
+		// A comment can be as long as a message, leaving no room for the rest.
+		if len(text) > maxCommentEcho {
+			text = append(text[:maxCommentEcho:maxCommentEcho], '…')
+		}
+		comment += fmt.Sprintf("\nComment: %s", string(text))
 	}
 
 	c.resetRating()
@@ -1501,6 +1567,9 @@ func (c *customContext) handleRateSubmit() error {
 
 	return nil
 }
+
+// maxCommentEcho is how much of a comment the rating confirmation repeats.
+const maxCommentEcho = 1000
 
 const stationMaxFaves = 10
 
@@ -1617,13 +1686,13 @@ func (c *customContext) handleShowFavorites() error {
 		stations = append(stations, s)
 	}
 
-	if len(stations) == 0 {
-		return c.Send("None of your favorite stations are available right now")
-	}
-
 	stations = slices.DeleteFunc(stations, func(i gira.Station) bool {
 		return i.Status != gira.AssetStatusActive
 	})
+
+	if len(stations) == 0 {
+		return c.Send("None of your favorite stations are available right now")
+	}
 
 	slices.SortFunc(stations, func(i, j gira.Station) int {
 		// first. compare by their label

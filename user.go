@@ -4,6 +4,7 @@ import (
 	"errors"
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 )
 
@@ -11,6 +12,7 @@ import (
 func (u *User) snapshot() User {
 	res := *u
 	res.Favorites = maps.Clone(u.Favorites)
+	res.CurrentTripRating.Reasons = slices.Clone(u.CurrentTripRating.Reasons)
 	return res
 }
 

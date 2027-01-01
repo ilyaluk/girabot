@@ -195,3 +195,20 @@ func TestBikeAvailable(t *testing.T) {
 		}
 	}
 }
+
+// Trip 123 was being watched when the rider turned up on trip 124.
+func TestWatchEndsReplacedTrip(t *testing.T) {
+	c := testClient(func(r *http.Request) (int, string) {
+		if r.URL.Path == "/trip/trip-details/123" {
+			return 200, `{"tripId":123,"startDate":"2026-12-31T12:00:00","endDate":"2026-12-31T12:10:00","coveredDistanceInMeters":2990}`
+		}
+		return 200, `{"activeTripId":124}`
+	})
+	var got []TripUpdate
+	for u := range c.WatchTrip(context.Background(), "", "123") {
+		got = append(got, u)
+	}
+	if len(got) != 2 || got[0].Code != "123" || !got[0].Finished || got[1].Code != "123" || got[1].Distance != 2990 {
+		t.Errorf("updates: %+v", got)
+	}
+}

@@ -121,9 +121,12 @@ func (c *Client) watchTrip(ctx context.Context, bikeHint string, resumeCode Trip
 				}
 			case found:
 				bikeErrors = 0
-				if bikeErrorKnown && !sameErrorCode(bikeErrorCode, doc.TripErrorCode) && doc.TripErrorCode != nil {
-					log.Printf("gira: bike %s reported error code %d", bike, *doc.TripErrorCode)
-					bikeErrorChanged = true
+				if bikeErrorKnown && !sameErrorCode(bikeErrorCode, doc.TripErrorCode) {
+					// No code or a zero one means that the error was cleared.
+					bikeErrorChanged = doc.TripErrorCode != nil && *doc.TripErrorCode != 0
+					if bikeErrorChanged {
+						log.Printf("gira: bike %s reported error code %d", bike, *doc.TripErrorCode)
+					}
 				}
 				bikeErrorCode, bikeErrorKnown = doc.TripErrorCode, true
 
@@ -136,6 +139,18 @@ func (c *Client) watchTrip(ctx context.Context, bikeHint string, resumeCode Trip
 		switch {
 		case err == nil:
 			pollErrors = 0
+
+			watched := code
+			if watched == "" {
+				watched = resumeCode
+			}
+			if watched != "" && trip.Code != watched {
+				// The rider is on another trip already, so this one is over.
+				log.Printf("gira: trip %s ended, trip %s is active now", watched, trip.Code)
+				c.sendFinishedTrip(ctx, watched, bike, startDate, send)
+				return
+			}
+
 			confirmed = true
 			bikeErrorChanged = false
 			code = trip.Code
