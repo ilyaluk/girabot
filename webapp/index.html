@@ -219,6 +219,8 @@
             const FAR_METERS = 10000;
             // How close to a station a tap has to be, in pixels.
             const TAP_RADIUS = 28;
+            // How soon a second tap has to follow to zoom, in milliseconds.
+            const DOUBLE_TAP_DELAY = 250;
 
             const map = L.map("map", {
                 zoomControl: false,
@@ -441,7 +443,7 @@
             }
 
             // The nearest station gets the tap, not the one drawn on top.
-            map.on("click", (e) => {
+            function selectNearest(point) {
                 let nearest = null;
                 let min = TAP_RADIUS;
                 for (const station of stations) {
@@ -450,14 +452,142 @@
                     }
                     const distance = map
                         .latLngToContainerPoint(station.marker.getLatLng())
-                        .distanceTo(e.containerPoint);
+                        .distanceTo(point);
                     if (distance < min) {
                         min = distance;
                         nearest = station;
                     }
                 }
                 select(nearest);
+            }
+
+            // A tap waits a moment, as it may be the first one of a zoom.
+            let tapTimer;
+            map.on("click", (e) => {
+                clearTimeout(tapTimer);
+                tapTimer = setTimeout(
+                    () => selectNearest(e.containerPoint),
+                    DOUBLE_TAP_DELAY,
+                );
             });
+            map.on("dblclick", () => clearTimeout(tapTimer));
+
+            // Zooming with one finger: tap, touch again and slide, down to zoom in.
+            // Leaflet has no such gesture, so this does what its pinch zoom does,
+            // with the same internal methods.
+            const slideZoom = {
+                // the last tap, or the touch that may become one
+                tap: null,
+                // the slide after a second tap
+                slide: null,
+
+                start(e) {
+                    const previous = this.tap;
+                    this.tap = null;
+                    if (e.touches.length !== 1) {
+                        this.end(e);
+                        return;
+                    }
+
+                    const { clientX: x, clientY: y } = e.touches[0];
+                    const now = Date.now();
+                    if (
+                        previous &&
+                        previous.end &&
+                        now - previous.end < DOUBLE_TAP_DELAY &&
+                        Math.hypot(x - previous.x, y - previous.y) < 40
+                    ) {
+                        clearTimeout(tapTimer);
+                        // or Leaflet would drag the map
+                        e.stopPropagation();
+                        this.slide = { y, moved: false };
+                    } else {
+                        this.tap = { x, y, start: now };
+                    }
+                },
+
+                move(e) {
+                    const touch = e.touches[0];
+                    if (this.tap) {
+                        const { x, y } = this.tap;
+                        if (Math.hypot(touch.clientX - x, touch.clientY - y) > 10) {
+                            this.tap = null;
+                        }
+                    }
+
+                    const slide = this.slide;
+                    if (!slide) {
+                        return;
+                    }
+                    e.preventDefault();
+                    if (!slide.moved) {
+                        // a plain double tap is never perfectly still
+                        if (Math.abs(touch.clientY - slide.y) < 5) {
+                            return;
+                        }
+                        shouldCenter = false;
+                        map._stop();
+                        slide.moved = true;
+                        slide.y = touch.clientY;
+                        slide.center = map.getCenter();
+                        slide.startZoom = slide.zoom = map.getZoom();
+                        map._moveStart(true, false);
+                    }
+                    slide.zoom = Math.min(
+                        map.getMaxZoom(),
+                        Math.max(
+                            map.getMinZoom(),
+                            slide.startZoom + (touch.clientY - slide.y) / 100,
+                        ),
+                    );
+                    cancelAnimationFrame(slide.frame);
+                    slide.frame = requestAnimationFrame(() =>
+                        map._move(slide.center, slide.zoom, {
+                            pinch: true,
+                            round: false,
+                        }),
+                    );
+                },
+
+                end(e) {
+                    if (this.tap) {
+                        const now = Date.now();
+                        if (now - this.tap.start < DOUBLE_TAP_DELAY) {
+                            this.tap.end = now;
+                        } else {
+                            this.tap = null;
+                        }
+                    }
+
+                    const slide = this.slide;
+                    this.slide = null;
+                    if (!slide || !slide.moved) {
+                        return;
+                    }
+                    // no click after a slide
+                    e.preventDefault();
+                    cancelAnimationFrame(slide.frame);
+                    map._animateZoom(
+                        slide.center,
+                        map._limitZoom(slide.zoom),
+                        true,
+                        map.options.zoomSnap,
+                    );
+                },
+            };
+            for (const [type, handler] of [
+                ["touchstart", "start"],
+                ["touchmove", "move"],
+                ["touchend", "end"],
+                ["touchcancel", "end"],
+            ]) {
+                // Captured, to come before Leaflet's own handlers.
+                map.getContainer().addEventListener(
+                    type,
+                    (e) => slideZoom[handler](e),
+                    { capture: true, passive: false },
+                );
+            }
 
             map.on("zoomend", () => stations.forEach(drawStation));
 
