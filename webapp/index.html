@@ -443,7 +443,7 @@
             }
 
             // The nearest station gets the tap, not the one drawn on top.
-            function selectNearest(point) {
+            function nearestStation(point) {
                 let nearest = null;
                 let min = TAP_RADIUS;
                 for (const station of stations) {
@@ -458,17 +458,25 @@
                         nearest = station;
                     }
                 }
-                select(nearest);
+                return nearest;
             }
 
-            // A tap waits a moment, as it may be the first one of a zoom.
+            // A station is selected at once. A tap next to the stations waits a moment
+            // before it closes the card, as it may be the first one of a zoom.
             let tapTimer;
             map.on("click", (e) => {
                 clearTimeout(tapTimer);
-                tapTimer = setTimeout(
-                    () => selectNearest(e.containerPoint),
-                    DOUBLE_TAP_DELAY,
-                );
+                // The second tap of a zoom selects nothing: the first one may have
+                // moved the map.
+                if (e.originalEvent.detail > 1 || slideZoom.isSecondTap) {
+                    return;
+                }
+                const station = nearestStation(e.containerPoint);
+                if (station) {
+                    select(station);
+                } else {
+                    tapTimer = setTimeout(() => select(null), DOUBLE_TAP_DELAY);
+                }
             });
             map.on("dblclick", () => clearTimeout(tapTimer));
 
@@ -480,16 +488,21 @@
                 tap: null,
                 // the slide after a second tap
                 slide: null,
+                // whether the last touch was a second tap
+                isSecondTap: false,
 
                 start(e) {
                     const previous = this.tap;
                     this.tap = null;
+                    this.isSecondTap = false;
                     if (e.touches.length !== 1) {
                         this.end(e);
                         return;
                     }
 
                     const { clientX: x, clientY: y } = e.touches[0];
+                    // The first tap may have opened the card under the finger.
+                    const onMap = map.getContainer().contains(e.target);
                     const now = Date.now();
                     if (
                         previous &&
@@ -500,8 +513,13 @@
                         clearTimeout(tapTimer);
                         // or Leaflet would drag the map
                         e.stopPropagation();
-                        this.slide = { y, moved: false };
-                    } else {
+                        this.slide = { x, y, moved: false, onPanel: !onMap };
+                        this.isSecondTap = true;
+                        if (!onMap) {
+                            // don't press what has just appeared there
+                            e.preventDefault();
+                        }
+                    } else if (onMap) {
                         this.tap = { x, y, start: now };
                     }
                 },
@@ -561,7 +579,18 @@
 
                     const slide = this.slide;
                     this.slide = null;
-                    if (!slide || !slide.moved) {
+                    if (!slide) {
+                        return;
+                    }
+                    if (!slide.moved) {
+                        // Leaflet zooms after a double tap, if it gets both taps.
+                        if (slide.onPanel && e.type === "touchend") {
+                            map._stop();
+                            map.setZoomAround(
+                                L.point(slide.x, slide.y),
+                                map.getZoom() + 1,
+                            );
+                        }
                         return;
                     }
                     // no click after a slide
@@ -582,7 +611,7 @@
                 ["touchcancel", "end"],
             ]) {
                 // Captured, to come before Leaflet's own handlers.
-                map.getContainer().addEventListener(
+                document.addEventListener(
                     type,
                     (e) => slideZoom[handler](e),
                     { capture: true, passive: false },
