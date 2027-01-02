@@ -5,11 +5,14 @@ import (
 	"encoding/base64"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	tele "gopkg.in/telebot.v3"
+
+	"github.com/ilyaluk/girabot/internal/gira"
 )
 
 // Data signed by Telegram itself, a public sample from
@@ -101,5 +104,33 @@ func TestSelectStationSignature(t *testing.T) {
 
 	if got := strings.TrimSpace(w.Body.String()); got != "bad auth_date" {
 		t.Errorf("got %q, want the request to pass the signature check and fail on auth_date", got)
+	}
+}
+
+func TestMapData(t *testing.T) {
+	stations := []gira.Station{
+		{Serial: "1", Name: "427 - Av. República", Status: gira.AssetStatusActive, Bikes: 3, Docks: 12, FreeDocks: 8},
+		{Serial: "2", Name: "105 - Centro", FreeDocks: -1},
+	}
+	got := newMapData(User{Favorites: map[gira.StationSerial]string{"1": "Work"}}, stations)
+	want := []mapStation{
+		{Number: "427", Name: "Av. República", Bikes: 3, Docks: 12, FreeDocks: 8, Status: "active", FavName: "Work"},
+		{Number: "105", Name: "Centro", Status: "inactive"},
+	}
+	if !reflect.DeepEqual(got.Stations, want) {
+		t.Errorf("stations = %+v", got.Stations)
+	}
+
+	for name, tt := range map[string]struct {
+		user User
+		want bool
+	}{
+		"no trip":         {User{}, false},
+		"on a trip":       {User{CurrentTripCode: "1"}, true},
+		"awaiting rating": {User{CurrentTripCode: "1", CurrentTripRateAwaiting: true}, false},
+	} {
+		if got := newMapData(tt.user, nil).OnTrip; got != tt.want {
+			t.Errorf("%s: on trip = %v", name, got)
+		}
 	}
 }

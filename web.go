@@ -26,6 +26,8 @@ var indexHTML []byte
 
 var staticServer = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
+	// an old page may not understand what the API returns
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Write(indexHTML)
 })
 
@@ -49,36 +51,54 @@ func (s *server) handleWebStations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	type respStation struct {
-		Number  string  `json:"number"`
-		Lat     float64 `json:"lat"`
-		Lng     float64 `json:"lng"`
-		Bikes   int     `json:"bikes"`
-		Docks   int     `json:"docks"`
-		Status  string  `json:"status"`
-		FavName string  `json:"fav_name,omitempty"`
-	}
-	resp := make([]respStation, len(stations))
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(newMapData(user, stations))
+}
 
+// mapData is what the map page shows.
+type mapData struct {
+	// OnTrip makes the map open with free docks instead of bikes.
+	OnTrip   bool         `json:"on_trip"`
+	Stations []mapStation `json:"stations"`
+}
+
+type mapStation struct {
+	Number    string  `json:"number"`
+	Name      string  `json:"name"`
+	Lat       float64 `json:"lat"`
+	Lng       float64 `json:"lng"`
+	Bikes     int     `json:"bikes"`
+	Docks     int     `json:"docks"`
+	FreeDocks int     `json:"free_docks"`
+	Status    string  `json:"status"`
+	FavName   string  `json:"fav_name,omitempty"`
+}
+
+func newMapData(user User, stations []gira.Station) mapData {
+	res := mapData{
+		// A finished trip stays saved until it is rated.
+		OnTrip:   user.CurrentTripCode != "" && !user.CurrentTripRateAwaiting,
+		Stations: make([]mapStation, len(stations)),
+	}
 	for i, station := range stations {
 		status := "active"
 		if station.Status != gira.AssetStatusActive {
 			status = "inactive"
 		}
 
-		resp[i] = respStation{
-			Number:  station.Number(),
-			Lat:     station.Latitude,
-			Lng:     station.Longitude,
-			Bikes:   station.Bikes,
-			Docks:   station.Docks,
-			Status:  status,
-			FavName: user.Favorites[station.Serial],
+		res.Stations[i] = mapStation{
+			Number:    station.Number(),
+			Name:      station.Location(),
+			Lat:       station.Latitude,
+			Lng:       station.Longitude,
+			Bikes:     station.Bikes,
+			Docks:     station.Docks,
+			FreeDocks: max(0, station.FreeDocks),
+			Status:    status,
+			FavName:   user.Favorites[station.Serial],
 		}
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp)
+	return res
 }
 
 func (s *server) handleWebSelectStation(w http.ResponseWriter, r *http.Request) {

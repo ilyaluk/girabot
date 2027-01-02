@@ -18,38 +18,143 @@
             integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
             crossorigin=""
         ></script>
-        <script
-            src="https://cdnjs.cloudflare.com/ajax/libs/svg.js/3.2.0/svg.min.js"
-            integrity="sha512-EmfT33UCuNEdtd9zuhgQClh7gidfPpkp93WO8GEfAP3cLD++UM1AG9jsTUitCI9DH5nF72XaFePME92r767dHA=="
-            crossorigin="anonymous"
-            referrerpolicy="no-referrer"
-        ></script>
         <style>
             html,
             body {
                 height: 100%;
                 margin: 0;
+                font-family: system-ui, -apple-system, Roboto, sans-serif;
             }
 
             #map {
-                min-height: 100%;
+                height: 100%;
             }
 
-            *:not(input):not(textarea) {
+            /* keeps the stations easier to see than the map */
+            .leaflet-tile-pane {
+                filter: saturate(0.45) brightness(1.06) contrast(0.92);
+            }
+
+            * {
                 -webkit-user-select: none; /* disable selection/Copy of UIWebView */
+                user-select: none;
                 -webkit-touch-callout: none; /* disable the IOS popup when long-press on a link */
+                -webkit-tap-highlight-color: transparent;
+            }
+
+            .station svg {
+                display: block;
+                filter: drop-shadow(0 1px 1px #0006) drop-shadow(0 2px 4px #0005);
+            }
+            .station text {
+                font-weight: 700;
+                text-anchor: middle;
+            }
+
+            #panel {
+                position: fixed;
+                left: 12px;
+                right: 12px;
+                bottom: calc(22px + env(safe-area-inset-bottom));
+                z-index: 1000;
+                pointer-events: none;
+            }
+            #panel > * {
+                pointer-events: auto;
+            }
+            #controls {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                pointer-events: none;
+            }
+            #controls > * {
+                pointer-events: auto;
+                box-shadow: 0 2px 8px #0005;
+            }
+            #modes {
+                display: flex;
+                padding: 4px;
+                border-radius: 22px;
+                background: #fff;
+            }
+            #modes button {
+                height: 36px;
+                padding: 0 14px;
+                border: 0;
+                border-radius: 18px;
+                background: none;
+                color: #555;
+                font: 600 14px system-ui, -apple-system, Roboto, sans-serif;
+            }
+            #modes button.on {
+                color: #fff;
+            }
+            #modes button.on[data-mode="bikes"] {
+                background: #2b8a3e;
+            }
+            #modes button.on[data-mode="docks"] {
+                background: #1c6fc4;
+            }
+            #locate {
+                display: grid;
+                place-items: center;
+                width: 44px;
+                height: 44px;
+                padding: 0;
+                border: 0;
+                border-radius: 50%;
+                background: #fff;
+            }
+
+            #card {
+                margin-top: 10px;
+                padding: 12px 16px;
+                border-radius: 14px;
+                background: #fff;
+                color: #555;
+                box-shadow: 0 2px 12px #0005;
+                font-size: 15px;
+                line-height: 1.45;
+            }
+            #card b {
+                display: block;
+                margin-bottom: 2px;
+                color: #111;
+            }
+            #card span {
+                margin-right: 14px;
+                white-space: nowrap;
+            }
+            #card .main {
+                color: #111;
+                font-weight: 700;
+            }
+
+            #notice {
+                position: fixed;
+                top: calc(12px + env(safe-area-inset-top));
+                left: 12px;
+                right: 12px;
+                z-index: 1000;
+                padding: 12px 16px;
+                border-radius: 14px;
+                background: #222e;
+                color: #fff;
+                font-size: 15px;
+                line-height: 1.4;
+                text-align: center;
+            }
+
+            [hidden] {
+                display: none !important;
             }
 
             .loading {
-                width: 100%;
-                height: 100%;
                 position: fixed;
-                top: 0;
-                right: 0;
-                bottom: 0;
-                left: 0;
+                inset: 0;
                 background-color: rgba(0, 0, 0, 0.5);
-                z-index: 1000;
+                z-index: 2000;
             }
             .loading-wheel {
                 width: 20px;
@@ -61,20 +166,14 @@
                 top: 50%;
                 left: 50%;
 
-                border-width: 30px;
-                border-radius: 50%;
-                -webkit-animation: spin 1s linear infinite;
-            }
-            .style-2 .loading-wheel {
-                border-style: double;
+                border: 30px double;
                 border-color: #ccc transparent;
+                border-radius: 50%;
+                animation: spin 1s linear infinite;
             }
-            @-webkit-keyframes spin {
-                0% {
-                    -webkit-transform: rotate(0);
-                }
+            @keyframes spin {
                 100% {
-                    -webkit-transform: rotate(-360deg);
+                    transform: rotate(-360deg);
                 }
             }
         </style>
@@ -82,203 +181,624 @@
     </head>
     <body>
         <div id="map"></div>
-        <div class="loading style-2"><div class="loading-wheel"></div></div>
+        <div id="notice" hidden></div>
+        <div id="panel">
+            <div id="controls">
+                <div id="modes">
+                    <button data-mode="bikes">🚲 Bikes</button>
+                    <button data-mode="docks">🅿️ Free docks</button>
+                </div>
+                <button id="locate" aria-label="My location">
+                    <svg
+                        width="22"
+                        height="22"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="#1a73e8"
+                        stroke-width="2"
+                    >
+                        <circle cx="12" cy="12" r="6.5" />
+                        <circle cx="12" cy="12" r="2.5" fill="#1a73e8" />
+                        <path d="M12 1.5v4M12 18.5v4M1.5 12h4M18.5 12h4" />
+                    </svg>
+                </button>
+            </div>
+            <div id="card" hidden></div>
+        </div>
+        <div class="loading"><div class="loading-wheel"></div></div>
         <script>
-            Telegram.WebApp.expand();
-            if (Telegram.WebApp.isVerticalSwipesEnabled) {
-                Telegram.WebApp.disableVerticalSwipes();
+            const tg = Telegram.WebApp;
+            tg.expand();
+            if (tg.isVerticalSwipesEnabled) {
+                tg.disableVerticalSwipes();
             }
 
-            const bounds = L.latLngBounds([
-                [38.624926, -9.306846],
-                [38.861357, -9.010074],
-            ]);
-            var map = L.map("map", {
+            const $ = (selector) => document.querySelector(selector);
+
+            // Riders further than this from any station get the whole city instead.
+            const FAR_METERS = 10000;
+            // How close to a station a tap has to be, in pixels.
+            const TAP_RADIUS = 28;
+            // How soon a second tap has to follow to zoom, in milliseconds.
+            const DOUBLE_TAP_DELAY = 250;
+
+            const map = L.map("map", {
                 zoomControl: false,
-                maxBounds: bounds,
-                minZoom: 12,
-                maxZoom: 17,
-            }).setView(bounds.getCenter(), 13);
+                // roughly from Cascais to Alcochete
+                maxBounds: [
+                    [38.55, -9.5],
+                    [38.95, -8.85],
+                ],
+                minZoom: 11,
+                maxZoom: 19,
+            }).setView([38.743, -9.155], 13);
 
             L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+                maxZoom: 19,
                 attribution:
-                    '&copy; <a href="http://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+                    '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
             }).addTo(map);
 
-            let lastSelectedStation = null;
-            let lastSelectedMarker = null;
-            Telegram.WebApp.MainButton.onClick(() => {
-                Telegram.WebApp.MainButton.hide();
-                document.getElementsByClassName("loading")[0].style.display =
-                    "block";
+            let stations = [];
+            let mode = "bikes";
+            let selected = null;
+            let position = null;
+            // The map moves to the rider once, unless they have moved it already.
+            let shouldCenter = true;
+
+            const isActive = (s) => s.status === "active" && s.docks > 0;
+            const count = (s) => (mode === "bikes" ? s.bikes : s.free_docks);
+
+            // More bikes or docks, stronger color. Outlines keep the pale ones visible.
+            const colors = {
+                bikes: {
+                    line: "#2b8a3e",
+                    few: "#e3f6dc",
+                    some: "#a5dd93",
+                    many: "#45ab55",
+                    text: "#14491f",
+                },
+                docks: {
+                    line: "#1c6fc4",
+                    few: "#e1effc",
+                    some: "#9ccbf5",
+                    many: "#3b8ede",
+                    text: "#0c3a6b",
+                },
+            };
+
+            function starPoints(radius) {
+                const points = [];
+                for (let i = 0; i < 10; i++) {
+                    const r = i % 2 ? radius * 0.48 : radius;
+                    const a = (Math.PI * i) / 5 - Math.PI / 2;
+                    points.push(
+                        (r * Math.cos(a)).toFixed(2) +
+                            "," +
+                            (r * Math.sin(a)).toFixed(2),
+                    );
+                }
+                return points.join(" ");
+            }
+
+            function stationIcon(station) {
+                const zoom = map.getZoom();
+                const active = isActive(station);
+                const isSelected = station === selected;
+                const isFav = active && !!station.fav_name;
+                const n = count(station);
+                const c = colors[mode];
+
+                let size = zoom <= 12 ? 11 : zoom === 13 ? 18 : zoom === 14 ? 24 : 30;
+                if (!active) {
+                    size = zoom < 14 ? 7 : 10;
+                }
+                if (isSelected) {
+                    size = Math.max(size + 8, 34);
+                }
+
+                let fill = c.many;
+                let line = c.line;
+                let text = "#fff";
+                if (!active) {
+                    fill = "#b5b5b5";
+                    line = "#fff";
+                } else if (n <= 0) {
+                    fill = "#fff";
+                    line = "#8a8a8a";
+                    text = "#777";
+                } else if (n <= 5) {
+                    fill = n <= 2 ? c.few : c.some;
+                    text = c.text;
+                }
+
+                // favorites are square
+                const shape = (r, corner, attrs) =>
+                    isFav
+                        ? `<rect x="${-r}" y="${-r}" width="${2 * r}" height="${2 * r}" rx="${corner}" ${attrs}/>`
+                        : `<circle r="${r}" ${attrs}/>`;
+
+                const r = size / 2;
+                let svg = "";
+                if (isSelected) {
+                    svg += shape(
+                        r + 4,
+                        r * 0.35 + 4,
+                        'fill="#fff" stroke="#111" stroke-width="3"',
+                    );
+                }
+                svg += shape(
+                    r,
+                    r * 0.35,
+                    `fill="${fill}" stroke="${line}" stroke-width="${size < 14 ? 1.5 : 2}"`,
+                );
+                if (active && size >= 18) {
+                    const font = size * (n > 9 ? 0.46 : 0.52);
+                    // digits are about 0.72 em tall
+                    svg += `<text y="${(font * 0.36).toFixed(2)}" font-size="${font}" fill="${text}">${n}</text>`;
+                }
+                if (isFav) {
+                    const star = size < 14 ? 5 : size < 20 ? 6 : 8;
+                    svg +=
+                        `<polygon transform="translate(${r * 0.95},${-r * 0.95})" points="${starPoints(star)}"` +
+                        ' fill="#ffc400" stroke="#5c4500" stroke-linejoin="round"/>';
+                }
+
+                return L.divIcon({
+                    className: "station",
+                    iconSize: [60, 60],
+                    html: `<svg width="60" height="60" viewBox="-30 -30 60 60">${svg}</svg>`,
+                });
+            }
+
+            // The steps outweigh the order Leaflet gives markers by latitude.
+            function stationZIndex(station) {
+                if (!isActive(station)) {
+                    return -100000;
+                }
+                if (station === selected) {
+                    return 1000000;
+                }
+                return 1000 * count(station) + (station.fav_name ? 100000 : 0);
+            }
+
+            function drawStation(station) {
+                station.marker
+                    .setIcon(stationIcon(station))
+                    .setZIndexOffset(stationZIndex(station));
+            }
+
+            function drawModes() {
+                for (const button of document.querySelectorAll("#modes button")) {
+                    button.classList.toggle("on", button.dataset.mode === mode);
+                }
+            }
+
+            const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+            function formatDistance(meters) {
+                return meters < 1000
+                    ? `${Math.round(meters / 10) * 10} m`
+                    : `${(meters / 1000).toFixed(1)} km`;
+            }
+
+            function drawCard() {
+                const card = $("#card");
+                card.hidden = !selected;
+                card.replaceChildren();
+                if (!selected) {
+                    return;
+                }
+
+                const add = (tag, text, isMain) => {
+                    const el = document.createElement(tag);
+                    el.textContent = text;
+                    el.classList.toggle("main", !!isMain);
+                    card.append(el, " ");
+                };
+                let title = selected.name;
+                if (selected.fav_name) {
+                    // the default name is a star as well
+                    const fav = selected.fav_name.replace(/^⭐\uFE0F?\s*/, "");
+                    title = "⭐️ " + (fav ? fav + " · " : "") + title;
+                }
+                add("b", title);
+                add("span", "🚲 " + plural(selected.bikes, "bike"), mode === "bikes");
+                add(
+                    "span",
+                    "🅿️ " + plural(selected.free_docks, "free dock"),
+                    mode === "docks",
+                );
+                if (position) {
+                    const meters = map.distance(position, selected.marker.getLatLng());
+                    add("span", "📍 " + formatDistance(meters));
+                }
+            }
+
+            function select(station) {
+                if (station === selected) {
+                    return;
+                }
+                const previous = selected;
+                selected = station;
+                if (previous) {
+                    drawStation(previous);
+                }
+                drawCard();
+
+                if (!station) {
+                    tg.MainButton.hide();
+                    return;
+                }
+                drawStation(station);
+                tg.MainButton.setText("View station " + station.number);
+                tg.MainButton.show();
+                tg.HapticFeedback.selectionChanged();
+
+                // don't leave it under the card
+                map.panInside(station.marker.getLatLng(), {
+                    paddingTopLeft: [40, 40],
+                    paddingBottomRight: [40, $("#panel").offsetHeight + 60],
+                });
+            }
+
+            // The nearest station gets the tap, not the one drawn on top.
+            function nearestStation(point) {
+                let nearest = null;
+                let min = TAP_RADIUS;
+                for (const station of stations) {
+                    if (!isActive(station)) {
+                        continue;
+                    }
+                    const distance = map
+                        .latLngToContainerPoint(station.marker.getLatLng())
+                        .distanceTo(point);
+                    if (distance < min) {
+                        min = distance;
+                        nearest = station;
+                    }
+                }
+                return nearest;
+            }
+
+            // A station is selected at once. A tap next to the stations waits a moment
+            // before it closes the card, as it may be the first one of a zoom.
+            let tapTimer;
+            map.on("click", (e) => {
+                clearTimeout(tapTimer);
+                // The second tap of a zoom selects nothing: the first one may have
+                // moved the map.
+                if (e.originalEvent.detail > 1 || slideZoom.isSecondTap) {
+                    return;
+                }
+                const station = nearestStation(e.containerPoint);
+                if (station) {
+                    select(station);
+                } else {
+                    tapTimer = setTimeout(() => select(null), DOUBLE_TAP_DELAY);
+                }
+            });
+            map.on("dblclick", () => clearTimeout(tapTimer));
+
+            // Zooming with one finger: tap, touch again and slide, down to zoom in.
+            // Leaflet has no such gesture, so this does what its pinch zoom does,
+            // with the same internal methods.
+            const slideZoom = {
+                // the last tap, or the touch that may become one
+                tap: null,
+                // the slide after a second tap
+                slide: null,
+                // whether the last touch was a second tap
+                isSecondTap: false,
+
+                start(e) {
+                    const previous = this.tap;
+                    this.tap = null;
+                    this.isSecondTap = false;
+                    if (e.touches.length !== 1) {
+                        this.end(e);
+                        return;
+                    }
+
+                    const { clientX: x, clientY: y } = e.touches[0];
+                    // The first tap may have opened the card under the finger.
+                    const onMap = map.getContainer().contains(e.target);
+                    const now = Date.now();
+                    if (
+                        previous &&
+                        previous.end &&
+                        now - previous.end < DOUBLE_TAP_DELAY &&
+                        Math.hypot(x - previous.x, y - previous.y) < 40
+                    ) {
+                        clearTimeout(tapTimer);
+                        // or Leaflet would drag the map
+                        e.stopPropagation();
+                        this.slide = { x, y, moved: false, onPanel: !onMap };
+                        this.isSecondTap = true;
+                        if (!onMap) {
+                            // don't press what has just appeared there
+                            e.preventDefault();
+                        }
+                    } else if (onMap) {
+                        this.tap = { x, y, start: now };
+                    }
+                },
+
+                move(e) {
+                    const touch = e.touches[0];
+                    if (this.tap) {
+                        const { x, y } = this.tap;
+                        if (Math.hypot(touch.clientX - x, touch.clientY - y) > 10) {
+                            this.tap = null;
+                        }
+                    }
+
+                    const slide = this.slide;
+                    if (!slide) {
+                        return;
+                    }
+                    e.preventDefault();
+                    if (!slide.moved) {
+                        // a plain double tap is never perfectly still
+                        if (Math.abs(touch.clientY - slide.y) < 5) {
+                            return;
+                        }
+                        shouldCenter = false;
+                        map._stop();
+                        slide.moved = true;
+                        slide.y = touch.clientY;
+                        slide.center = map.getCenter();
+                        slide.startZoom = slide.zoom = map.getZoom();
+                        map._moveStart(true, false);
+                    }
+                    slide.zoom = Math.min(
+                        map.getMaxZoom(),
+                        Math.max(
+                            map.getMinZoom(),
+                            slide.startZoom + (touch.clientY - slide.y) / 100,
+                        ),
+                    );
+                    cancelAnimationFrame(slide.frame);
+                    slide.frame = requestAnimationFrame(() =>
+                        map._move(slide.center, slide.zoom, {
+                            pinch: true,
+                            round: false,
+                        }),
+                    );
+                },
+
+                end(e) {
+                    if (this.tap) {
+                        const now = Date.now();
+                        if (now - this.tap.start < DOUBLE_TAP_DELAY) {
+                            this.tap.end = now;
+                        } else {
+                            this.tap = null;
+                        }
+                    }
+
+                    const slide = this.slide;
+                    this.slide = null;
+                    if (!slide) {
+                        return;
+                    }
+                    if (!slide.moved) {
+                        // Leaflet zooms after a double tap, if it gets both taps.
+                        if (slide.onPanel && e.type === "touchend") {
+                            map._stop();
+                            map.setZoomAround(
+                                L.point(slide.x, slide.y),
+                                map.getZoom() + 1,
+                            );
+                        }
+                        return;
+                    }
+                    // no click after a slide
+                    e.preventDefault();
+                    cancelAnimationFrame(slide.frame);
+                    map._animateZoom(
+                        slide.center,
+                        map._limitZoom(slide.zoom),
+                        true,
+                        map.options.zoomSnap,
+                    );
+                },
+            };
+            for (const [type, handler] of [
+                ["touchstart", "start"],
+                ["touchmove", "move"],
+                ["touchend", "end"],
+                ["touchcancel", "end"],
+            ]) {
+                // Captured, to come before Leaflet's own handlers.
+                document.addEventListener(
+                    type,
+                    (e) => slideZoom[handler](e),
+                    { capture: true, passive: false },
+                );
+            }
+
+            map.on("zoomend", () => stations.forEach(drawStation));
+
+            $("#modes").addEventListener("click", (e) => {
+                const button = e.target.closest("button");
+                if (!button || button.dataset.mode === mode) {
+                    return;
+                }
+                mode = button.dataset.mode;
+                drawModes();
+                drawCard();
+                stations.forEach(drawStation);
+                tg.HapticFeedback.selectionChanged();
+            });
+
+            let noticeTimer;
+            function showNotice(text) {
+                $("#notice").textContent = text;
+                $("#notice").hidden = false;
+                clearTimeout(noticeTimer);
+                noticeTimer = setTimeout(() => ($("#notice").hidden = true), 7000);
+            }
+            $("#notice").onclick = () => ($("#notice").hidden = true);
+
+            // Shows the rider with at least two stations they can use.
+            function centerOnRider() {
+                shouldCenter = false;
+
+                const distances = stations
+                    .filter(isActive)
+                    .map((s) => map.distance(position, s.marker.getLatLng()));
+                const nearest = Math.min(...distances);
+                if (distances.length && nearest > FAR_METERS) {
+                    map.fitBounds(
+                        L.latLngBounds(stations.map((s) => [s.lat, s.lng])),
+                        { padding: [16, 16] },
+                    );
+                    showNotice(
+                        `You are far from Lisbon's Gira stations: the nearest one is ${Math.round(nearest / 1000)} km away.`,
+                    );
+                    return;
+                }
+
+                const usable = stations.filter((s) => isActive(s) && count(s) > 0);
+                const size = map.getSize();
+                const margin = 20;
+                const isVisible = (station, zoom) => {
+                    const offset = map
+                        .project(station.marker.getLatLng(), zoom)
+                        .subtract(map.project(position, zoom));
+                    return (
+                        Math.abs(offset.x) < size.x / 2 - margin &&
+                        offset.y > -size.y / 2 + margin &&
+                        offset.y < size.y / 2 - $("#panel").offsetHeight - 40
+                    );
+                };
+                let zoom = 15;
+                while (
+                    zoom > map.getMinZoom() &&
+                    usable.filter((s) => isVisible(s, zoom)).length <
+                        Math.min(2, usable.length)
+                ) {
+                    zoom--;
+                }
+                map.setView(position, zoom);
+            }
+
+            const riderLayer = L.layerGroup().addTo(map);
+
+            map.on("locationfound", (e) => {
+                position = e.latlng;
+                riderLayer.clearLayers();
+                // how far off the location may be
+                L.circle(position, {
+                    radius: e.accuracy,
+                    interactive: false,
+                    weight: 1.5,
+                    color: "#1a73e8",
+                    fillOpacity: 0.15,
+                }).addTo(riderLayer);
+                // Under the stations. The glow shows around one that covers the dot.
+                L.marker(position, {
+                    interactive: false,
+                    zIndexOffset: -200000,
+                    icon: L.divIcon({
+                        className: "",
+                        iconSize: [56, 56],
+                        html:
+                            '<svg width="56" height="56" viewBox="-28 -28 56 56">' +
+                            '<radialGradient id="glow">' +
+                            '<stop offset="0.3" stop-color="#1a73e8" stop-opacity="0.55"/>' +
+                            '<stop offset="1" stop-color="#1a73e8" stop-opacity="0"/>' +
+                            "</radialGradient>" +
+                            '<circle r="28" fill="url(#glow)"/>' +
+                            '<circle r="8" fill="#1a73e8" stroke="#fff" stroke-width="3"/></svg>',
+                    }),
+                }).addTo(riderLayer);
+
+                drawCard();
+                if (shouldCenter && stations.length) {
+                    centerOnRider();
+                }
+            });
+
+            let askedForLocation = false;
+            map.on("locationerror", (e) => {
+                console.log(e.message);
+                if (askedForLocation) {
+                    showNotice(
+                        "Could not get your location. Please check that Telegram is allowed to use it.",
+                    );
+                }
+            });
+
+            map.on("dragstart", () => (shouldCenter = false));
+
+            $("#locate").onclick = () => {
+                askedForLocation = true;
+                shouldCenter = true;
+                map.locate({ enableHighAccuracy: true });
+            };
+
+            tg.MainButton.onClick(() => {
+                if (!selected) {
+                    return;
+                }
+                tg.MainButton.hide();
+                $(".loading").hidden = false;
                 fetch(
-                    "api/selectStation?number=" +
-                        lastSelectedStation.number +
-                        "&" +
-                        Telegram.WebApp.initData,
+                    "api/selectStation?number=" + selected.number + "&" + tg.initData,
                 )
                     .then((resp) => {
                         if (!resp.ok) {
                             throw new Error("http " + resp.status);
                         }
-                        Telegram.WebApp.close();
+                        tg.close();
                     })
                     .catch((e) => {
                         alert(
                             "Could not select the station.\nPlease open the map again.",
                         );
-                        Telegram.WebApp.close();
+                        tg.close();
                     });
             });
 
-            function getStationMarker(station, isCurrent) {
-                let draw = SVG().viewbox(0, 0, 512, 512);
+            drawModes();
+            map.locate();
 
-                // credits to https://www.svgrepo.com/svg/481040/map-marker-6
-                let path = draw
-                    .path(
-                        "M390.54,55.719C353.383,18.578,304.696,0,255.993,0c-48.688,0-97.391,18.578-134.547," +
-                            "55.719c-59.219,59.219-74.641,149.563-36.094,218.875C129.586,354.109,255.993,512,255.993," +
-                            "512s126.422-157.891,170.656-237.406C465.195,205.281,449.773,114.938,390.54,55.719z",
-                    )
-                    .transform({ scale: 0.94 })
-                    .stroke({
-                        color: isCurrent ? "#ff2222" : "#333",
-                        width: isCurrent ? 30 : 15,
-                    });
-                let zindex = 0;
-
-                let isFav = station.fav_name != null;
-
-                if (station.status !== "active" || !station.docks > 0) {
-                    path.fill("#aaa");
-                    zindex = -100;
-                } else {
-                    const bikeFraction = station.bikes / station.docks;
-                    let fillFraction = 0;
-                    if (bikeFraction > 0) {
-                        // otherwise stations with 1 bike show almost empty
-                        fillFraction = (bikeFraction + 0.2) / 1.2;
+            fetch("api/stations?" + tg.initData)
+                .then((resp) => {
+                    if (!resp.ok) {
+                        throw new Error("http " + resp.status);
                     }
-                    const pct = 100 - 100 * fillFraction;
-
-                    let gradient = draw
-                        .gradient("linear", function (add) {
-                            add.stop({ offset: pct + "%", color: "#fff" });
-                            add.stop({
-                                offset: pct + "%",
-                                color: isFav ? "#FFD700" : "#89BF56",
-                            });
-                        })
-                        .from(0, 0)
-                        .to(0, 1);
-                    path.attr({ fill: gradient });
-                    // need to outweight default zindex generated from location
-                    zindex = 1000 * (station.bikes + 1);
-
-                    if (isFav) {
-                        zindex += 1000 * 50;
-                    }
-                }
-
-                if (isCurrent) {
-                    zindex = 1000 * 1000;
-                }
-
-                let icon = "data:image/svg+xml;base64," + btoa(draw.svg());
-                const iconSize = 40;
-
-                return L.marker([station.lat, station.lng], {
-                    icon: L.icon({
-                        iconUrl: icon,
-                        iconSize: [iconSize, iconSize],
-                        iconAnchor: [iconSize / 2, iconSize],
-                    }),
-                    zIndexOffset: zindex,
-                });
-            }
-
-            function addStation(station) {
-                let marker = getStationMarker(station, false);
-                marker.addTo(map);
-
-                if (marker.options.zIndexOffset < 0) {
-                    // don't set click handler for inactive stations
-                    return;
-                }
-
-                marker.on("click", () => {
-                    if (
-                        lastSelectedStation &&
-                        lastSelectedStation.number === station.number
-                    ) {
-                        return;
-                    }
-
-                    if (lastSelectedMarker) {
-                        let newMarker = getStationMarker(
-                            lastSelectedStation,
-                            false,
-                        );
-                        lastSelectedMarker
-                            .setIcon(newMarker.options.icon)
-                            .setZIndexOffset(newMarker.options.zIndexOffset);
-                    }
-
-                    let mb = Telegram.WebApp.MainButton;
-                    mb.show();
-                    mb.showProgress(false);
-                    mb.setText(
-                        "View station " +
-                            station.number +
-                            " (" +
-                            station.bikes +
-                            "/" +
-                            station.docks +
-                            " bikes)",
-                    );
-                    mb.hideProgress();
-
-                    let newMarker = getStationMarker(station, true);
-                    marker
-                        .setIcon(newMarker.options.icon)
-                        .setZIndexOffset(newMarker.options.zIndexOffset);
-
-                    lastSelectedStation = station;
-                    lastSelectedMarker = marker;
-
-                    Telegram.WebApp.HapticFeedback.selectionChanged();
-                });
-            }
-
-            fetch("api/stations?" + Telegram.WebApp.initData)
-                .then((r) => r.json())
+                    return resp.json();
+                })
                 .then((data) => {
-                    document.getElementsByClassName(
-                        "loading",
-                    )[0].style.display = "none";
-
-                    for (let [idx, station] of data.entries()) {
-                        addStation(station);
+                    if (data.on_trip) {
+                        // the next thing they need is a place to leave the bike
+                        mode = "docks";
+                        drawModes();
+                    }
+                    for (const station of data.stations) {
+                        // Taps are handled by the map.
+                        station.marker = L.marker([station.lat, station.lng], {
+                            interactive: false,
+                            icon: stationIcon(station),
+                            zIndexOffset: stationZIndex(station),
+                        }).addTo(map);
+                    }
+                    stations = data.stations;
+                    $(".loading").hidden = true;
+                    if (position && shouldCenter) {
+                        centerOnRider();
                     }
                 })
                 .catch((e) => {
+                    console.log(e);
                     alert(
                         "Internal error.\nPlease check 'ℹ️ Status',\nor log in, if you haven't.",
                     );
-                    Telegram.WebApp.close();
+                    tg.close();
                 });
-
-            map.on("locationfound", (e) => {
-                L.marker(e.latlng, { zIndexOffset: 200000 }).addTo(map);
-                L.circle(e.latlng, e.accuracy).addTo(map);
-            });
-            map.on("locationerror", (e) => {
-                // TODO: alert or something
-                console.log(e.message);
-            });
-
-            map.locate({ setView: true, maxZoom: 15 });
         </script>
     </body>
 </html>
